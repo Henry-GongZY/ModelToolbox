@@ -14,12 +14,16 @@ const state = {
   mode: "browse", // browse | compare | pytorch
   browse: {
     modelId: null, ir: null, meta: null, profileId: null, mapped: null,
+    profileSummary: null, opByNode: {},
     heatOn: false, heatMode: "duration",
   },
   compare: {
     diffId: null, diff: null, match: null, folding: null,
     aModelId: null, bModelId: null, nodesA: {}, nodesB: {},
     navIdx: -1, mappedA: null, mappedB: null, nameA: "", nameB: "",
+    profileIdA: null, profileIdB: null, profileSummaryA: null, profileSummaryB: null,
+    opByNodeA: {}, opByNodeB: {}, heatOn: false, heatMode: "duration",
+    foldedGroups: new Set(), highlightedGroupId: null,
     useNetronCompare: true, diffMode: true, diffTint: true, syncView: true,
     consistentOpacity: 0.25,
   },
@@ -27,6 +31,7 @@ const state = {
   pendingCompare: { a: null, b: null },
   layerPanelClosed: false,
   navList: [],
+  profileSide: "a",
 };
 
 // ---------- init the Netron bridge with app dependencies ----------
@@ -50,6 +55,11 @@ initBridge({
     $("dlg-compare").classList.add("hidden");
     closePalette();
   },
+  openContextMenu: (x, y) => {
+    openCtxMenu(x, y, state.mode === "pytorch" ? pytorchMenuItems() : canvasMenuItems());
+  },
+  closeContextMenu: closeCtxMenu,
+  getCompareHeatMaps: computeCompareHeatMaps,
 });
 
 // ---------- tiny helpers ----------
@@ -126,6 +136,7 @@ function setMode(mode) {
   $("diff-nav").classList.toggle("hidden", !(mode === "compare" && state.compare.diffMode));
   if (mode === "compare") setLayer("layer-diff", true);
   if (mode === "browse" && state.browse.modelId) applyBrowseNetronView();
+  updateProfileBtn();
   $("sb-right").textContent =
     mode === "compare" ? `对比 · A ${state.compare.nameA} ⇄ B ${state.compare.nameB}`
     : mode === "pytorch" ? "PyTorch 层级"
@@ -176,6 +187,7 @@ async function openModelFile(file) {
     const ms = Math.round(performance.now() - t0);
     state.browse = {
       modelId: res.model_id, ir: res.ir, meta: res.meta, profileId: null, mapped: null,
+      profileSummary: null, opByNode: {},
       heatOn: false, heatMode: "duration",
     };
     setMode("browse");
@@ -209,6 +221,13 @@ function showModelProps() {
     : "");
 }
 
+function updateProfileBtn() {
+  const btn = $("profile-summary-btn");
+  if (!btn) return;
+  const hasCmpProf = state.mode === "compare" && !!(state.compare.mappedA || state.compare.mappedB);
+  btn.classList.toggle("hidden", !hasCmpProf);
+}
+
 async function openProfileFile(file, target) {
   try {
     const b64 = await fileToBase64(file);
@@ -218,13 +237,28 @@ async function openProfileFile(file, target) {
       res = await apiPost("/api/profile/upload", { name: file.name, data_base64: b64, model_id: state.browse.modelId });
       state.browse.profileId = res.profile_id;
       state.browse.mapped = res.mapped;
+      state.browse.profileSummary = res.summary || null;
+      state.browse.opByNode = res.op_by_node || {};
+      setLayer("layer-heat", true);
     } else {
       const modelId = target === "a" ? state.compare.aModelId : state.compare.bModelId;
+      if (!modelId) { toast("请先完成模型对比"); return; }
       res = await apiPost("/api/profile/upload", { name: file.name, data_base64: b64, model_id: modelId });
-      if (target === "a") state.compare.mappedA = res.mapped;
-      else state.compare.mappedB = res.mapped;
+      if (target === "a") {
+        state.compare.profileIdA = res.profile_id;
+        state.compare.mappedA = res.mapped;
+        state.compare.profileSummaryA = res.summary || null;
+        state.compare.opByNodeA = res.op_by_node || {};
+      } else {
+        state.compare.profileIdB = res.profile_id;
+        state.compare.mappedB = res.mapped;
+        state.compare.profileSummaryB = res.summary || null;
+        state.compare.opByNodeB = res.op_by_node || {};
+      }
+      state.profileSide = target;
+      setLayer("layer-cmp-heat", true);
     }
-    setLayer("layer-heat", true);
+    updateProfileBtn();
     refreshLayerPanel();
     refreshLayers();
     const note = `${file.name}: ${Object.keys(res.mapped.per_node).length} 映射 / ${res.mapped.unmapped.length} 未映射` +
@@ -287,12 +321,16 @@ function applyDiffResult(res, ms, nameA, nameB) {
     aModelId: res.a_model_id, bModelId: res.b_model_id,
     nodesA: res.nodes_a || {}, nodesB: res.nodes_b || {},
     mappedA: null, mappedB: null, nameA, nameB,
+    profileIdA: null, profileIdB: null, profileSummaryA: null, profileSummaryB: null,
+    opByNodeA: {}, opByNodeB: {}, heatOn: false,
+    foldedGroups: new Set(), highlightedGroupId: null,
     navIdx: -1, useNetronCompare: true, diffMode: true, diffTint: true,
   });
   state.detailCache = { a: {}, b: {} };
   $("cmp-head-a").innerHTML = `A: <span>${esc(nameA)}</span>`;
   $("cmp-head-b").innerHTML = `B: <span>${esc(nameB)}</span>`;
   setMode("compare");
+  updateProfileBtn();
   applyCompareNetronViews();
   renderDiffSummary();
   $("props").classList.add("hidden"); // summary starts collapsed
@@ -407,6 +445,24 @@ function renderDiffDetail(nd) {
     ]) + changesHtml + evHtml;
 }
 
+function renderGroupDetail(g) {
+  const el = $("diff-detail");
+  if (!el || !g) return;
+  el.innerHTML =
+    `<h4>公共子图组详情 (${esc(g.group_id)})</h4>` +
+    kvTable([
+      ["标签", g.label],
+      ["节点数", `${(g.node_ids_a || []).length} (A) / ${(g.node_ids_b || []).length} (B)`],
+      ["内部边数", g.internal_edge_count],
+      ["置信度", g.confidence != null ? Number(g.confidence).toFixed(2) : "—"],
+      ["A 边界输入", ((g.boundary_inputs && g.boundary_inputs.a) || []).join(", ") || "—"],
+      ["A 边界输出", ((g.boundary_outputs && g.boundary_outputs.a) || []).join(", ") || "—"],
+      ["B 边界输入", ((g.boundary_inputs && g.boundary_inputs.b) || []).join(", ") || "—"],
+      ["B 边界输出", ((g.boundary_outputs && g.boundary_outputs.b) || []).join(", ") || "—"],
+      ["摘要", g.summary || "—"],
+    ]);
+}
+
 function renderDiffSummary() {
   if (!state.compare.diffMode) { $("props").classList.add("hidden"); return; }
   const d = state.compare.diff;
@@ -417,17 +473,65 @@ function renderDiffSummary() {
     ["歧义", sum.ambiguous]].filter((r) => r[1]);
   const interesting = d.node_diffs.filter((nd) => nd.kind !== "unchanged");
   state.navList = interesting;
+  const groups = (state.compare.folding && state.compare.folding.groups) || [];
+  const foldedSet = state.compare.foldedGroups instanceof Set ? state.compare.foldedGroups : new Set();
+  const foldHtml = groups.length
+    ? `<h4>公共子图组 (${groups.length})</h4>` + groups.map((g) => {
+        const checked = foldedSet.has(g.group_id) ? "checked" : "";
+        const hlCls = state.compare.highlightedGroupId === g.group_id ? " hl" : "";
+        return `<div class="fold-row${hlCls}" data-gid="${esc(g.group_id)}">
+          <input type="checkbox" data-fold-gid="${esc(g.group_id)}" ${checked} title="折叠/淡出此公共子图">
+          <span class="fold-label" data-hl-gid="${esc(g.group_id)}">
+            <b>${esc(g.group_id)}</b>: ${esc(g.label)}
+            <span class="fold-meta">${(g.node_ids_a || []).length} 节点 · 置信度 ${Number(g.confidence).toFixed(2)}</span>
+          </span>
+        </div>`;
+      }).join("")
+    : "";
   $("props-title").textContent = "差异摘要";
   $("props-body").innerHTML =
     kvTable(rows) + `<p>${d.topology_identical ? "拓扑指纹一致" : "拓扑指纹不一致"}</p>` +
     `<div id="diff-detail"></div>` +
+    foldHtml +
     (interesting.length
       ? "<h4>差异列表</h4><table>" + interesting.map((nd, i) =>
         `<tr style="cursor:pointer" data-i="${i}"><td>${DIFF_BADGE[nd.kind] || "M"} ${esc(nd.kind)}</td><td>${esc(nd.a_display || nd.b_display)}</td></tr>`).join("") + "</table>"
       : "<p>无结构差异 🎉</p>");
   $("props-body").querySelectorAll("tr[data-i]").forEach((el) =>
     el.addEventListener("click", () => gotoDiff(parseInt(el.dataset.i, 10))));
-  if (state.compare.navIdx >= 0 && state.compare.navIdx < interesting.length) {
+  $("props-body").querySelectorAll("input[data-fold-gid]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const gid = chk.dataset.foldGid;
+      if (!(state.compare.foldedGroups instanceof Set)) state.compare.foldedGroups = new Set();
+      if (chk.checked) state.compare.foldedGroups.add(gid);
+      else state.compare.foldedGroups.delete(gid);
+      netronApplyDiffTint();
+      setStatusText(`公共子图组 ${gid} ${chk.checked ? "已折叠淡出" : "已展开恢复"}`);
+    });
+  });
+  $("props-body").querySelectorAll("[data-hl-gid]").forEach((lbl) => {
+    lbl.addEventListener("click", () => {
+      const gid = lbl.dataset.hlGid;
+      const grp = groups.find((x) => x.group_id === gid);
+      if (!grp) return;
+      if (state.compare.highlightedGroupId === gid) {
+        state.compare.highlightedGroupId = null;
+        netronApplyDiffTint();
+        renderDiffSummary();
+        return;
+      }
+      state.compare.highlightedGroupId = gid;
+      netronApplyDiffTint();
+      renderDiffSummary();
+      renderGroupDetail(grp);
+      if (grp.node_ids_a && grp.node_ids_a[0]) netronFocusId("netron-frame-a", grp.node_ids_a[0], true);
+      if (grp.node_ids_b && grp.node_ids_b[0]) netronFocusId("netron-frame-b", grp.node_ids_b[0], true);
+    });
+  });
+  if (state.compare.highlightedGroupId) {
+    const grp = groups.find((x) => x.group_id === state.compare.highlightedGroupId);
+    if (grp) renderGroupDetail(grp);
+  } else if (state.compare.navIdx >= 0 && state.compare.navIdx < interesting.length) {
     highlightDiffRow(state.compare.navIdx);
     renderDiffDetail(interesting[state.compare.navIdx]);
     $("diff-nav-pos").textContent = `${state.compare.navIdx + 1}/${interesting.length}`;
@@ -445,6 +549,7 @@ function highlightDiffRow(idx) {
 function gotoDiff(i) {
   const list = state.navList || [];
   if (!list.length) return;
+  state.compare.highlightedGroupId = null;
   state.compare.navIdx = ((i % list.length) + list.length) % list.length;
   const nd = list[state.compare.navIdx];
   $("diff-nav-pos").textContent = `${state.compare.navIdx + 1}/${list.length}`;
@@ -456,8 +561,20 @@ function gotoDiff(i) {
 $("diff-summary-btn").addEventListener("click", () => {
   if (!state.compare.diffMode) { toast("请先开启 Diff 模式"); return; }
   const p = $("props");
-  if (p.classList.contains("hidden")) { renderDiffSummary(); openProps(); }
-  else { p.classList.add("hidden"); }
+  if (p.classList.contains("hidden") || $("props-title").textContent !== "差异摘要") {
+    renderDiffSummary();
+    openProps();
+  } else {
+    p.classList.add("hidden");
+  }
+});
+$("profile-summary-btn").addEventListener("click", () => {
+  const p = $("props");
+  if (p.classList.contains("hidden") || $("props-title").textContent !== "Profile 热点与追溯") {
+    showProfileProps();
+  } else {
+    p.classList.add("hidden");
+  }
 });
 $("diff-prev").addEventListener("click", () => gotoDiff((state.compare.navIdx === -1 ? 0 : state.compare.navIdx) - 1));
 $("diff-next").addEventListener("click", () => gotoDiff(state.compare.navIdx + 1));
@@ -465,7 +582,10 @@ $("diff-next").addEventListener("click", () => gotoDiff(state.compare.navIdx + 1
 // ---------- layers & heat ----------
 function getLayer(id) {
   if (id === "layer-heat") return !!state.browse.heatOn;
-  if (id === "heat-mode") return state.browse.heatMode || "duration";
+  if (id === "layer-cmp-heat") return !!state.compare.heatOn;
+  if (id === "heat-mode") {
+    return (state.mode === "compare" ? state.compare.heatMode : state.browse.heatMode) || "duration";
+  }
   if (id === "layer-diff") return !!state.compare.diffTint;
   if (id === "sync-view") return !!state.compare.syncView;
   if (id === "layer-diff-mode") return !!state.compare.diffMode;
@@ -474,7 +594,11 @@ function getLayer(id) {
 }
 function setLayer(id, val) {
   if (id === "layer-heat") state.browse.heatOn = !!val;
-  else if (id === "heat-mode") state.browse.heatMode = String(val || "duration");
+  else if (id === "layer-cmp-heat") state.compare.heatOn = !!val;
+  else if (id === "heat-mode") {
+    if (state.mode === "compare") state.compare.heatMode = String(val || "duration");
+    else state.browse.heatMode = String(val || "duration");
+  }
   else if (id === "layer-diff") state.compare.diffTint = !!val;
   else if (id === "sync-view") state.compare.syncView = !!val;
   else if (id === "layer-diff-mode") state.compare.diffMode = !!val;
@@ -498,6 +622,33 @@ function heatStyles(mapped, mode) {
   return out;
 }
 
+function computeCompareHeatMaps() {
+  if (!state.compare.heatOn) return { a: {}, b: {} };
+  const mode = state.compare.heatMode || "duration";
+  const ma = state.compare.mappedA, mb = state.compare.mappedB;
+  const vals = [];
+  for (const m of [ma, mb]) {
+    if (!m || !m.per_node) continue;
+    for (const p of Object.values(m.per_node)) {
+      vals.push(mode === "share" ? p.share : p.duration_us);
+    }
+  }
+  if (!vals.length) return { a: {}, b: {} };
+  const min = Math.min(...vals), max = Math.max(...vals);
+  const minEl = $("heat-min"), maxEl = $("heat-max");
+  if (minEl) minEl.textContent = mode === "share" ? `${(min * 100).toFixed(1)}%` : `${min.toFixed(0)}us`;
+  if (maxEl) maxEl.textContent = mode === "share" ? `${(max * 100).toFixed(1)}%` : `${max.toFixed(0)}us`;
+  const colorize = (m) => {
+    const out = {};
+    if (!m || !m.per_node) return out;
+    for (const [nid, p] of Object.entries(m.per_node)) {
+      out[nid] = heatColor(mode === "share" ? p.share : p.duration_us, min, max);
+    }
+    return out;
+  };
+  return { a: colorize(ma), b: colorize(mb) };
+}
+
 function refreshLayers() {
   const heatMode = getLayer("heat-mode") || "duration";
   if (state.mode === "browse") {
@@ -507,6 +658,116 @@ function refreshLayers() {
   } else if (state.mode === "compare") {
     netronApplyDiffTint();
   }
+}
+
+// ---------- profile hotspots & traceability drawer ----------
+function classifyUnmapped(u) {
+  const r = String(u.reason || "");
+  if (r.includes("fused")) return { cls: "fused", label: "融合" };
+  if (r.startsWith("ambiguous")) return { cls: "ambiguous", label: "歧义" };
+  return { cls: "unmapped", label: "未映射" };
+}
+
+function renderProfileSection(mapped, summary, opByNode, sideTag) {
+  if (!mapped) return "<p>该侧尚未导入 Profile。</p>";
+  const fpStatus = mapped.model_fingerprint_matched === true ? "匹配"
+    : mapped.model_fingerprint_matched === false ? "⚠ 不匹配"
+    : "未提供";
+  const mappedCount = Object.keys(mapped.per_node || {}).length;
+  const unmappedList = mapped.unmapped || [];
+  const headKv = kvTable([
+    ["设备", (summary && summary.device) || "—"],
+    ["已映射 / 未映射", `${mappedCount} / ${unmappedList.length}`],
+    ["覆盖率", `${((mapped.coverage || 0) * 100).toFixed(1)}%`],
+    ["已映射总耗时", `${(mapped.total_mapped_us || 0).toFixed(1)} us`],
+    ["端到端耗时 (独立口径)", mapped.end_to_end_us != null ? `${mapped.end_to_end_us.toFixed(1)} us` : "—"],
+    ["模型指纹", fpStatus],
+  ]);
+  const warns = (mapped.warnings || []).length
+    ? "<h4>告警</h4>" + mapped.warnings.map((w) => `<p style="margin:3px 0;color:var(--ambiguous)">${esc(w)}</p>`).join("")
+    : "";
+  const hotRows = Object.values(mapped.per_node || {}).sort((x, y) => y.duration_us - x.duration_us);
+  const hotHtml = hotRows.length
+    ? "<h4>热点算子</h4><table>" + hotRows.map((p) => {
+        const op = (opByNode && opByNode[p.node_id]) || "";
+        return `<tr class="prof-row-click" data-prof-focus="${esc(sideTag)}" data-nid="${esc(p.node_id)}">
+          <td><code>${esc(p.node_id)}</code>${op ? `<span class="fold-meta">${esc(op)}</span>` : ""}</td>
+          <td style="text-align:right">${p.duration_us.toFixed(1)} us<span class="fold-meta">${(p.share * 100).toFixed(1)}% · ×${p.calls}</span></td>
+        </tr>`;
+      }).join("") + "</table>"
+    : "<p>无已映射热点。</p>";
+  const unmHtml = unmappedList.length
+    ? `<h4>未映射 / 歧义 / 融合记录 (${unmappedList.length})</h4><table>` + unmappedList.map((u) => {
+        const b = classifyUnmapped(u);
+        const candStr = (u.candidates || []).length ? `<span class="fold-meta">候选: ${esc(u.candidates.join(", "))}</span>` : "";
+        return `<tr>
+          <td><span class="prof-badge ${b.cls}">${b.label}</span> #${u.record_index}</td>
+          <td><code>${esc(u.node_ref || "—")}</code><span class="fold-meta">${esc(u.reason || "")}</span>${candStr}</td>
+        </tr>`;
+      }).join("") + "</table>"
+    : "";
+  return headKv + warns + hotHtml + unmHtml;
+}
+
+function showProfileProps(side) {
+  if (side) state.profileSide = side;
+  const body = $("props-body");
+  $("props-title").textContent = "Profile 热点与追溯";
+  openProps();
+  if (state.mode === "compare") {
+    const ma = state.compare.mappedA, mb = state.compare.mappedB;
+    if (!ma && !mb) { body.innerHTML = "<p>当前对比尚未导入 Profile。</p>"; return; }
+    let deltaHtml = "";
+    if (ma && mb && state.compare.match && state.compare.match.matches) {
+      const pairs = [];
+      for (const m of state.compare.match.matches) {
+        const pa = ma.per_node[m.a_node_id], pb = mb.per_node[m.b_node_id];
+        if (!pa || !pb) continue;
+        const delta = pb.duration_us - pa.duration_us;
+        const pct = pa.duration_us > 0 ? (delta / pa.duration_us) * 100 : null;
+        pairs.push({ m, pa, pb, delta, pct });
+      }
+      pairs.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta));
+      deltaHtml = pairs.length
+        ? `<h4>A/B 配对耗时变化 (${pairs.length})</h4><table>` + pairs.map((x) => {
+            const cls = x.delta > 0 ? "prof-delta-pos" : x.delta < 0 ? "prof-delta-neg" : "";
+            const sign = x.delta > 0 ? "+" : "";
+            const pctStr = x.pct != null ? ` (${sign}${x.pct.toFixed(1)}%)` : "";
+            return `<tr class="prof-row-click" data-delta-a="${esc(x.m.a_node_id)}" data-delta-b="${esc(x.m.b_node_id)}">
+              <td><code>${esc(x.m.a_node_id)}</code><span class="fold-meta">${x.pa.duration_us.toFixed(1)} → ${x.pb.duration_us.toFixed(1)} us</span></td>
+              <td class="${cls}" style="text-align:right">${sign}${x.delta.toFixed(1)} us${pctStr}</td>
+            </tr>`;
+          }).join("") + "</table>"
+        : "<p>两侧暂无可配对的性能记录。</p>";
+    }
+    const cur = state.profileSide === "b" ? "b" : "a";
+    const tabs = `<div class="prof-tabs">
+      <button class="prof-tab ${cur === "a" ? "active" : ""}" data-prof-tab="a">A 侧${ma ? "" : " (未加载)"}</button>
+      <button class="prof-tab ${cur === "b" ? "active" : ""}" data-prof-tab="b">B 侧${mb ? "" : " (未加载)"}</button>
+    </div>`;
+    const secHtml = cur === "a"
+      ? renderProfileSection(ma, state.compare.profileSummaryA, state.compare.opByNodeA, "a")
+      : renderProfileSection(mb, state.compare.profileSummaryB, state.compare.opByNodeB, "b");
+    body.innerHTML = deltaHtml + tabs + secHtml;
+    body.querySelectorAll("[data-prof-tab]").forEach((btn) =>
+      btn.addEventListener("click", () => showProfileProps(btn.dataset.profTab)));
+    body.querySelectorAll("[data-delta-a]").forEach((tr) =>
+      tr.addEventListener("click", () => {
+        netronFocusId("netron-frame-a", tr.dataset.deltaA, true);
+        netronFocusId("netron-frame-b", tr.dataset.deltaB, true);
+      }));
+  } else {
+    if (!state.browse.mapped) { body.innerHTML = "<p>请先导入 Profile 文件。</p>"; return; }
+    body.innerHTML = renderProfileSection(
+      state.browse.mapped, state.browse.profileSummary, state.browse.opByNode, "browse");
+  }
+  body.querySelectorAll("[data-prof-focus]").forEach((tr) =>
+    tr.addEventListener("click", () => {
+      const s = tr.dataset.profFocus, nid = tr.dataset.nid;
+      if (s === "browse") netronFocusByName(nid);
+      else if (s === "a") netronFocusId("netron-frame-a", nid, true);
+      else if (s === "b") netronFocusId("netron-frame-b", nid, true);
+    }));
 }
 
 // ---------- floating layer panel ----------
@@ -525,9 +786,15 @@ function refreshLayerPanel() {
         rows.push(["slider-consistent", "一致部分透明度", state.compare.consistentOpacity]);
         rows.push(["sync-view", "点击跟随对侧", getLayer("sync-view")]);
       }
+      if (state.compare.mappedA || state.compare.mappedB) {
+        rows.push(["layer-cmp-heat", "性能热力图", getLayer("layer-cmp-heat")]);
+      }
     }
-    const heatOn = mode === "browse" && getLayer("layer-heat");
+    const heatOn = (mode === "browse" && getLayer("layer-heat"))
+      || (mode === "compare" && (state.compare.mappedA || state.compare.mappedB) && getLayer("layer-cmp-heat"));
     const heatMode = getLayer("heat-mode");
+    const hasProf = (mode === "browse" && !!state.browse.mapped)
+      || (mode === "compare" && !!(state.compare.mappedA || state.compare.mappedB));
     $("lp-toggles").innerHTML = rows.map(([id, label, checked]) => {
       if (id === "slider-consistent") {
         return `<label class="lp-toggle">一致部分透明度
@@ -541,7 +808,8 @@ function refreshLayerPanel() {
         <select id="heat-mode" class="menu-select" style="margin-left:auto">
           <option value="duration" ${heatMode === "duration" ? "selected" : ""}>耗时</option>
           <option value="share" ${heatMode === "share" ? "selected" : ""}>占比</option>
-        </select></label>` : "");
+        </select></label>` : "") +
+      (hasProf ? `<button id="lp-open-profile" class="lp-link-btn">⏱ Profile 热点与追溯</button>` : "");
     for (const [id] of rows) {
       const el = $(id);
       if (!el) continue;
@@ -557,7 +825,7 @@ function refreshLayerPanel() {
         }
         if (id === "slider-consistent") return;
         setLayer(id, el.checked);
-        if (id === "layer-heat") { refreshLayerPanel(); refreshLayers(); }
+        if (id === "layer-heat" || id === "layer-cmp-heat") { refreshLayerPanel(); refreshLayers(); }
         else if (id === "layer-diff") { refreshLayers(); }
       });
       el.addEventListener("input", () => {
@@ -574,6 +842,8 @@ function refreshLayerPanel() {
       setLayer("heat-mode", hm.value);
       refreshLayers();
     });
+    const lpProf = $("lp-open-profile");
+    if (lpProf) lpProf.addEventListener("click", () => showProfileProps());
     panel.classList.remove("hidden");
   } else {
     panel.classList.add("hidden");
@@ -646,27 +916,49 @@ function canvasMenuItems() {
     { action: "pytorch", icon: "🐍", label: "PyTorch 项目…" },
     "-",
     { action: "props-model", icon: "ⓘ", label: "模型属性", disabled: !state.browse.meta },
-    { action: "load-profile", icon: "⏱", label: "加载 Profile…", disabled: !state.browse.modelId },
-    "-",
+  ];
+  if (state.mode === "compare") {
+    items.push({ action: "load-profile-a", icon: "⏱", label: "加载 Profile A…", disabled: !state.compare.aModelId });
+    items.push({ action: "load-profile-b", icon: "⏱", label: "加载 Profile B…", disabled: !state.compare.bModelId });
+    if (state.compare.mappedA || state.compare.mappedB) {
+      items.push({ action: "props-profile", icon: "📊", label: "Profile 热点与追溯" });
+    }
+  } else {
+    items.push({ action: "load-profile", icon: "⏱", label: "加载 Profile…", disabled: !state.browse.modelId });
+    if (state.browse.mapped) {
+      items.push({ action: "props-profile", icon: "📊", label: "Profile 热点与追溯" });
+    }
+  }
+  items.push("-",
     { action: "panel-layers", icon: "▤", label: "图层面板" },
     { action: "palette", icon: "⌘", label: "命令面板", hint: "⌘K" },
-  ];
+  );
   if (state.mode === "compare" && state.compare.diffId) {
     items.push("-");
     for (const f of ["json", "csv", "md", "html"]) {
       items.push({ action: `export:${f}`, icon: "↧", label: `导出 Diff ${f.toUpperCase()}` });
     }
+    if (state.compare.profileIdA) {
+      items.push({ action: "export:pa:json", icon: "↧", label: "导出 Profile A JSON" });
+      items.push({ action: "export:pa:csv", icon: "↧", label: "导出 Profile A CSV" });
+    }
+    if (state.compare.profileIdB) {
+      items.push({ action: "export:pb:json", icon: "↧", label: "导出 Profile B JSON" });
+      items.push({ action: "export:pb:csv", icon: "↧", label: "导出 Profile B CSV" });
+    }
   }
   if (state.mode === "browse" && state.browse.profileId) {
+    items.push("-");
     items.push({ action: "export:pjson", icon: "↧", label: "导出 Profile JSON" });
     items.push({ action: "export:pcsv", icon: "↧", label: "导出 Profile CSV" });
+    items.push({ action: "export:pmd", icon: "↧", label: "导出 Profile MD" });
   }
   return items;
 }
 
 function pytorchMenuItems() {
   return [
-    { action: "pt-toggle", icon: "▦", label: "概览 / 详细切换" },
+    { action: "pt-toggle", icon: "▦", label: "概览 / FX 详细切换" },
     { action: "pt-back", icon: "←", label: "返回模型画布" },
   ];
 }
@@ -677,7 +969,10 @@ function runAction(action) {
     case "compare": openCompareDialog(); break;
     case "pytorch": setMode("pytorch"); break;
     case "props-model": showModelProps(); break;
+    case "props-profile": showProfileProps(); break;
     case "load-profile": $("file-profile").click(); break;
+    case "load-profile-a": $("file-profile-a").click(); break;
+    case "load-profile-b": $("file-profile-b").click(); break;
     case "panel-layers":
       state.layerPanelClosed = false;
       refreshLayerPanel();
@@ -697,7 +992,14 @@ function runAction(action) {
 
 async function exportAs(fmt) {
   try {
-    if (fmt.startsWith("p")) {
+    if (fmt.startsWith("pa:") || fmt.startsWith("pb:")) {
+      const side = fmt[1];
+      const realFmt = fmt.slice(3);
+      const pid = side === "a" ? state.compare.profileIdA : state.compare.profileIdB;
+      if (!pid) { toast(`当前没有 ${side.toUpperCase()} 侧 profile`); return; }
+      await apiDownload("/api/export/profile", { profile_id: pid, format: realFmt },
+        `profile_${side}_report.${realFmt}`);
+    } else if (fmt.startsWith("p")) {
       if (!state.browse.profileId) { toast("当前没有已映射的 profile"); return; }
       await apiDownload("/api/export/profile", { profile_id: state.browse.profileId, format: fmt.slice(1) },
         `profile_report.${fmt.slice(1)}`);
@@ -721,10 +1023,27 @@ function paletteActions() {
     { icon: "⌘", label: "命令面板帮助（↑↓ 选择，↵ 执行）", run: () => {} },
   ];
   if (state.browse.meta) acts.push({ icon: "ⓘ", label: "模型属性", run: showModelProps });
-  if (state.browse.modelId) acts.push({ icon: "⏱", label: "加载 Profile…", run: () => $("file-profile").click() });
+  if (state.mode === "compare") {
+    if (state.compare.aModelId) acts.push({ icon: "⏱", label: "加载 Profile A…", run: () => $("file-profile-a").click() });
+    if (state.compare.bModelId) acts.push({ icon: "⏱", label: "加载 Profile B…", run: () => $("file-profile-b").click() });
+    if (state.compare.mappedA || state.compare.mappedB) {
+      acts.push({ icon: "📊", label: "Profile 热点与追溯", run: () => showProfileProps() });
+    }
+  } else if (state.browse.modelId) {
+    acts.push({ icon: "⏱", label: "加载 Profile…", run: () => $("file-profile").click() });
+    if (state.browse.mapped) acts.push({ icon: "📊", label: "Profile 热点与追溯", run: () => showProfileProps() });
+  }
   if (state.mode === "compare" && state.compare.diffId) {
     for (const f of ["json", "csv", "md", "html"]) {
       acts.push({ icon: "↧", label: `导出 Diff ${f.toUpperCase()}`, run: () => exportAs(f) });
+    }
+    if (state.compare.profileIdA) {
+      acts.push({ icon: "↧", label: "导出 Profile A JSON", run: () => exportAs("pa:json") });
+      acts.push({ icon: "↧", label: "导出 Profile A CSV", run: () => exportAs("pa:csv") });
+    }
+    if (state.compare.profileIdB) {
+      acts.push({ icon: "↧", label: "导出 Profile B JSON", run: () => exportAs("pb:json") });
+      acts.push({ icon: "↧", label: "导出 Profile B CSV", run: () => exportAs("pb:csv") });
     }
     acts.push({ icon: "▤", label: "差异摘要", run: () => {
       if (!state.compare.diffMode) { toast("请先开启 Diff 模式"); return; }
@@ -734,6 +1053,7 @@ function paletteActions() {
   }
   if (state.browse.profileId) {
     acts.push({ icon: "↧", label: "导出 Profile JSON", run: () => exportAs("pjson") });
+    acts.push({ icon: "↧", label: "导出 Profile MD", run: () => exportAs("pmd") });
   }
   return acts;
 }
@@ -848,9 +1168,10 @@ async function loadPytorch() {
       setStatus($("pt-status"), `加载失败: ${res.error}`, "err");
       return;
     }
+    const fxCount = res.fx_graph && Array.isArray(res.fx_graph.nodes) ? res.fx_graph.nodes.length : 0;
     const msg = res.degraded
       ? `已加载模块树 (${countModules(res.module_tree)} 模块) · ⚠ FX 追踪失败，仅模块树: ${res.fx_error}`
-      : `已加载模块树 (${countModules(res.module_tree)} 模块) · FX 算子图已捕获`;
+      : `已加载模块树 (${countModules(res.module_tree)} 模块) · FX 算子图已捕获 (${fxCount} 节点)`;
     setStatus($("pt-status"), msg, res.degraded ? "err" : "ok");
     refreshWelcome();
     refreshLayerPanel();
@@ -864,6 +1185,11 @@ function countModules(tree) {
   for (const c of tree.children || []) n += countModules(c);
   return n;
 }
+function totalModuleParams(tree) {
+  let n = tree.param_count || 0;
+  for (const c of tree.children || []) n += totalModuleParams(c);
+  return n;
+}
 function flattenClient(tree, depth) {
   const out = [{ path: tree.path, class_name: tree.class_name, depth,
                  param_count: tree.param_count, param_bytes: tree.param_bytes,
@@ -872,10 +1198,7 @@ function flattenClient(tree, depth) {
   return out;
 }
 
-function renderPtMain() {
-  const res = state.pytorch.result;
-  if (!res || !res.ok) { $("pt-main").innerHTML = ""; return; }
-  const overview = state.pytorch.view === "overview";
+function renderPtTreeHtml(tree, overview) {
   const html = [];
   const walk = (node, depth) => {
     const collapsed = overview && (node.is_leaf || !(node.children || []).length);
@@ -887,8 +1210,11 @@ function renderPtMain() {
     if (collapsed) return;
     for (const c of node.children || []) walk(c, depth + 1);
   };
-  walk(res.module_tree, 0);
-  $("pt-main").innerHTML = html.join("");
+  walk(tree, 0);
+  return html.join("");
+}
+
+function bindPtTreeClicks() {
   $("pt-main").querySelectorAll(".pt-row").forEach((el) =>
     el.addEventListener("click", () => {
       $("pt-main").querySelectorAll(".pt-row").forEach((r) => r.classList.remove("sel"));
@@ -896,6 +1222,84 @@ function renderPtMain() {
       state.pytorch.selected = el.dataset.path;
       showPtDetail(el.dataset.path);
     }));
+}
+
+function renderPtMain() {
+  const res = state.pytorch.result;
+  if (!res || !res.ok) { $("pt-main").innerHTML = ""; return; }
+  const overview = state.pytorch.view === "overview";
+  const toggleBtn = $("pt-view-toggle");
+  if (toggleBtn) toggleBtn.textContent = overview ? "切到 FX 详细" : "切到模块概览";
+  const fxNodes = res.fx_graph && Array.isArray(res.fx_graph.nodes) ? res.fx_graph.nodes : [];
+  const modCount = countModules(res.module_tree);
+  const paramSum = totalModuleParams(res.module_tree);
+  const fxBadge = fxNodes.length
+    ? `<span class="pt-badge ok">FX 已捕获: ${fxNodes.length} 节点</span>`
+    : `<span class="pt-badge warn">⚠ FX 降级</span>`;
+  const headHtml = `<div class="pt-head">
+    <b>${overview ? "模块概览" : "FX 算子图详细"}</b>
+    <span>${modCount} 模块 · ${paramSum.toLocaleString()} params</span>
+    ${fxBadge}
+  </div>`;
+  if (overview) {
+    $("pt-main").innerHTML = headHtml + renderPtTreeHtml(res.module_tree, true);
+    bindPtTreeClicks();
+    return;
+  }
+  if (fxNodes.length) {
+    const rowsHtml = fxNodes.map((n, i) => `
+      <tr class="pt-fx-row" data-fx-idx="${i}">
+        <td style="color:var(--muted)">${i}</td>
+        <td><span class="pt-fx-op">${esc(n.op)}</span></td>
+        <td><code>${esc(n.name)}</code></td>
+        <td><code>${esc(n.target)}</code></td>
+        <td><code>${esc(JSON.stringify(n.args || []))}</code></td>
+      </tr>`).join("");
+    $("pt-main").innerHTML = headHtml +
+      `<table class="pt-fx-table"><thead><tr><th>#</th><th>op</th><th>name</th><th>target</th><th>args</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
+    $("pt-main").querySelectorAll(".pt-fx-row").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        $("pt-main").querySelectorAll(".pt-fx-row").forEach((r) => r.classList.remove("sel"));
+        tr.classList.add("sel");
+        showFxDetail(fxNodes[parseInt(tr.dataset.fxIdx, 10)]);
+      });
+    });
+  } else {
+    const warnBanner = `<div class="pt-warn-banner">
+      <b>FX 追踪失败，已降级为模块树视图</b>
+      <code>${esc(res.fx_error || "未生成 FX 图")}</code>
+    </div>`;
+    $("pt-main").innerHTML = headHtml + warnBanner + renderPtTreeHtml(res.module_tree, false);
+    bindPtTreeClicks();
+  }
+}
+
+function showFxDetail(node) {
+  const res = state.pytorch.result;
+  if (!node || !res || !res.ok) return;
+  openProps();
+  $("props-title").textContent = "FX 节点属性";
+  let modHtml = "";
+  if (node.op === "call_module") {
+    const flat = flattenClient(res.module_tree, 0);
+    const mod = flat.find((x) => x.path === node.target);
+    if (mod) {
+      modHtml = "<h4>对应模块参数</h4>" + kvTable([
+        ["类名", mod.class_name],
+        ["路径", mod.path || "(root)"],
+        ["参数量", mod.param_count],
+        ["参数字节", mod.param_bytes || 0],
+        ["leaf", mod.is_leaf ? "是" : "否"],
+      ]);
+    }
+  }
+  $("props-body").innerHTML = kvTable([
+    ["名称", node.name],
+    ["op", node.op],
+    ["target", node.target],
+    ["args", node.args || []],
+    ["kwargs", node.kwargs || {}],
+  ]) + modHtml;
 }
 
 function showPtDetail(path) {
@@ -934,7 +1338,8 @@ window.addEventListener("keydown", (e) => {
 
 // ---------- debug/test hook ----------
 window.__mtbx = { state, applyBrowseNetronView, applyCompareNetronViews,
-  netronApplyDiffTint, netronFocusId, refreshLayers, refreshLayerPanel };
+  netronApplyDiffTint, netronFocusId, refreshLayers, refreshLayerPanel,
+  showProfileProps, computeCompareHeatMaps };
 
 // ---------- init ----------
 (async function init() {

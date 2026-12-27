@@ -185,3 +185,27 @@ def test_flatten_tree_unique_paths(good_project):
     assert len(paths) == len(set(paths))
     depths = [n["depth"] for n in flat]
     assert depths[0] == 0 and all(d >= 0 for d in depths)
+
+
+def test_is_torch_available_cached(monkeypatch):
+    import subprocess
+    from modeltoolbox import pytorch_importer
+
+    calls = []
+
+    class _Proc:
+        returncode = 0
+
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        return _Proc()
+
+    monkeypatch.setattr(pytorch_importer, "_TORCH_AVAILABLE_CACHE", None)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert pytorch_importer.is_torch_available() is True
+    assert pytorch_importer.is_torch_available() is True
+    assert len(calls) == 1
+    assert pytorch_importer.is_torch_available(force_refresh=True) is True
+    assert len(calls) == 2
+

@@ -6,11 +6,12 @@
 
 ## 功能
 
-- **单模型浏览**：ONNX 元信息、计算图（缩放/平移/适合视图）、节点详情（op/domain/属性/shape/dtype/参数/嵌套子图）、搜索定位。
-- **双模型对比**：多阶段可解释匹配（锚点+拓扑传播，名称只是证据之一）、差异分类（新增/删除/算子/属性/shape/dtype/参数/连接变化）、匹配歧义显式标注（不强行配对）、差异摘要+导航+同步定位、仅看差异、公共子图折叠/展开、字段级变化详情。
-- **热力图图层**：标准 JSON/CSV profile 导入，节点耗时/占比着色，独立图例与开关，与 Diff 图层可同时开启。
-- **PyTorch 层级**：子进程隔离加载本地 `nn.Module` 层级，leaf 模块规则，FX 算子图捕获，失败可读降级。
-- **导出**：diff → JSON/CSV/Markdown/HTML；profile → JSON/CSV/Markdown。
+- **单模型浏览**：基于 Netron 的算子级计算图查看（缩放/平移/自适应）、模型元信息与解析告警、`⌘/Ctrl+K` 搜索定位、右键画布菜单。
+- **双模型对比**：双 Netron 并排视图、多阶段可解释匹配（锚点+拓扑传播，名称只是证据之一）、差异分类（新增/删除/算子/属性/shape/dtype/参数/连接变化）、匹配歧义显式标注、Diff 模式总开关、一致部分透明度可调滑杆、差异导航与字段级变更/匹配依据详情、点击跟随对侧。
+- **公共子图折叠/高亮**：基于 `/api/fold` 与高置信度连通分组，在差异摘要抽屉内支持一键高亮边界并淡出折叠组（可逆恢复）。
+- **热力图与 Profile 追溯**：标准 JSON/CSV profile 导入（支持 Browse 与 Compare 双侧共享色阶），节点耗时/占比着色；**与 Diff 图层独立开关且双通道共存**（填充=热力，边框/虚线=差异类型）；提供热点算子排行、A/B 配对耗时 Delta 对照及未映射/歧义/融合记录完整追溯面板。
+- **PyTorch 层级与 FX 算子图**：子进程隔离加载本地 `nn.Module` 层级，支持 leaf 规则与「模块概览 / FX 算子图详细」切换，FX trace 失败时可读降级回模块树。
+- **导出**：diff → JSON/CSV/Markdown/HTML；profile → JSON/CSV/Markdown/HTML（支持单模型及对比模式 A/B）。
 
 ## Netron viewer 依赖说明
 
@@ -19,7 +20,7 @@ Copyright (c) Lutz Roeder）。viewer 前端**不在本仓库中存储**，而�
 `netron>=9.3.5,<10` 安装，由 `modeltoolbox/netron_assets.py` 在运行时从
 site-packages 读取并提供服务。`backend/modeltoolbox/frontend/netron.patch`
 以补丁形式移除 Google Analytics 遥测、ipinfo.io 查询和 cookie 弹窗，保证
-**零外发流量**；补丁若与已安装版本不匹配会在启动时报错而不是静默失效。
+**零外发流量**；补丁使用严格上下文匹配，若与已安装版本不匹配会在启动时报错而不是静默失效。
 
 ## 安装与启动
 
@@ -51,12 +52,12 @@ python3 -m venv .venv
 > 首次启动无需任何文件：欢迎页直接把 `.onnx` 拖进窗口即可；示例 fixtures
 > 由 `scripts/make_fixtures.py` / `scripts/make_unet_fixtures.py` 可复现生成。
 
-服务只绑定 `127.0.0.1`。模型/profile 通过**本地路径**加载（输入框填路径），不会离开本机。
+服务只绑定 `127.0.0.1`。模型/profile 通过**本地路径**或文件选择上传，不会离开本机。
 
 ## 运行测试
 
 ```bash
-.venv/bin/python -m pytest tests/ -v      # 全量 92 项（核心引擎 + API 集成）
+.venv/bin/python -m pytest tests/ -v      # 全量 pytest（核心引擎 + API 集成 + 回归测试）
 .venv/bin/python scripts/stress_test.py   # 1k/5k 压测（结果写 docs/stress_results.json）
 ```
 
@@ -71,12 +72,12 @@ python3 -m venv .venv
 ## 目录结构
 
 ```
-backend/modeltoolbox/   # Python 后端（IR/导入/匹配/diff/折叠/profile/布局/导出/服务）
-frontend/               # 零构建 vanilla JS + SVG 前端
-tests/                  # pytest（单元 + 集成 + API）
-scripts/                # fixture 生成、压测
-docs/                   # PRD/架构/路线图/进度/验收报告/profile 格式说明
-fixtures/               # 合成 ONNX 与 profile 样例
+backend/modeltoolbox/           # Python 后端（IR/导入/匹配/diff/折叠/profile/导出/Netron 资源与补丁/服务）
+backend/modeltoolbox/frontend/  # 随包分发的零构建 vanilla JS 前端（app.js / mtbx-bridge.js / netron.patch）
+tests/                          # pytest（单元 + 集成 + API + 回归）
+scripts/                        # fixture 生成、压测
+docs/                           # PRD/架构/路线图/进度/验收报告/profile 格式说明
+fixtures/                       # 合成 ONNX 与 profile 样例
 ```
 
 ## 安全边界

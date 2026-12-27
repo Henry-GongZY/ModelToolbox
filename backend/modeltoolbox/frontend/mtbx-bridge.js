@@ -13,6 +13,15 @@ let deps = {
     findPartner: () => null,
     openPalette: () => {},
     closeModals: () => {},
+    openContextMenu: () => {},
+    closeContextMenu: () => {},
+    getCompareHeatMaps: () => ({ a: {}, b: {} }),
+};
+
+const DIFF_BORDER = {
+    added: "#2da44e", removed: "#f85149", op_changed: "#ff7b72",
+    attr_changed: "#f0883e", shape_changed: "#db61a2", dtype_changed: "#a371f7",
+    param_changed: "#58a6ff", connection_changed: "#d29922", ambiguous: "#e3b341",
 };
 
 export function initBridge(d) {
@@ -69,7 +78,10 @@ export function netronHideChrome(frameId) {
             ".toolbar, #menu-button, #titlebar { display: none !important; }\n" +
             ":root { --mtbx-consistent-opacity: " + deps.state.compare.consistentOpacity + "; }\n" +
             "g.mtbx-consistent { opacity: var(--mtbx-consistent-opacity); }\n" +
+            "g.mtbx-folded { opacity: 0.08 !important; }\n" +
             "path.mtbx-consistent-edge { opacity: var(--mtbx-consistent-opacity); }\n" +
+            "path.mtbx-diff-border { stroke-width: 3px !important; }\n" +
+            "path.mtbx-group-hl { stroke: #0969da !important; stroke-width: 3px !important; }\n" +
             "g.node { transition: opacity .25s; }\n" +
             "path { transition: opacity .25s; }";
     });
@@ -90,8 +102,12 @@ export function netronSetConsistentOpacity(v) {
 
 // ---- browse-mode heatmap ------------------------------------------------
 
+let heatSeq = 0;
+
 export function netronApplyHeat(heatMap, attempt) {
+    const seq = attempt ? heatSeq : ++heatSeq;
     frameReady("netron-frame", (w) => {
+        if (seq !== heatSeq) return;
         const doc = deps.$("netron-frame").contentDocument;
         doc.querySelectorAll("path.mtbx-heat").forEach((p) => {
             p.classList.remove("mtbx-heat");
@@ -118,7 +134,7 @@ export function netronApplyHeat(heatMap, attempt) {
         // Netron builds node DOM after the model table exists — retry while
         // no node element has been built yet.
         if (built === 0 && (attempt || 0) < 40) {
-            setTimeout(() => netronApplyHeat(heatMap, (attempt || 0) + 1), 400);
+            setTimeout(() => { if (seq === heatSeq) netronApplyHeat(heatMap, (attempt || 0) + 1); }, 400);
             return;
         }
         if (Object.keys(heatMap).length) {
@@ -132,20 +148,41 @@ export function netronApplyHeat(heatMap, attempt) {
 
 // ---- compare-mode diff view ----------------------------------------------
 
-// view: { consistentNodes:Set, nodeKinds:{name:kind}, edgeKinds:{tensor:{kind}} }
+const diffSeq = {};
+
+// view: { consistentNodes:Set, nodeKinds:{name:kind}, edgeKinds:{tensor:{kind}},
+//         heatMap:{name:color}, foldedNodes:Set, highlightedNodes:Set }
 export function netronApplyDiffView(frameId, side, view, attempt) {
+    const seq = attempt ? diffSeq[frameId] : (diffSeq[frameId] = (diffSeq[frameId] || 0) + 1);
     frameReady(frameId, (w) => {
+        if (seq !== diffSeq[frameId]) return;
         const doc = deps.$(frameId).contentDocument;
         doc.querySelectorAll("path.mtbx-heat").forEach((p) => {
             p.classList.remove("mtbx-heat");
             p.style.fill = "";
         });
         doc.querySelectorAll("g.mtbx-consistent").forEach((g) => g.classList.remove("mtbx-consistent"));
+        doc.querySelectorAll("g.mtbx-folded").forEach((g) => g.classList.remove("mtbx-folded"));
         doc.querySelectorAll("path.mtbx-consistent-edge").forEach((p) => {
             p.classList.remove("mtbx-consistent-edge");
             p.style.stroke = "";
         });
+        doc.querySelectorAll("path.mtbx-diff-border").forEach((p) => {
+            p.classList.remove("mtbx-diff-border");
+            p.style.stroke = "";
+            p.style.strokeDasharray = "";
+        });
+        doc.querySelectorAll("path.mtbx-group-hl").forEach((p) => {
+            p.classList.remove("mtbx-group-hl");
+        });
         netronHideChrome(frameId);
+
+        const heatMap = view.heatMap || {};
+        const foldedNodes = view.foldedNodes || new Set();
+        const highlightedNodes = view.highlightedNodes || new Set();
+        const consistentNodes = view.consistentNodes || new Set();
+        const nodeKinds = view.nodeKinds || {};
+        const edgeKinds = view.edgeKinds || {};
 
         const target = w.__view__._target;
         let built = 0;
@@ -154,22 +191,53 @@ export function netronApplyDiffView(frameId, side, view, attempt) {
             if (!name) continue;
             if (gnode && gnode.element) {
                 const paths = gnode.element.querySelectorAll("g.node-item path");
+                const border = gnode.element.querySelector("path.node-border");
                 if (paths.length) built += 1;
-                if (view.consistentNodes.has(name)) {
+
+                if (foldedNodes.has(name)) {
+                    gnode.element.classList.add("mtbx-folded");
+                } else if (consistentNodes.has(name)) {
                     gnode.element.classList.add("mtbx-consistent");
-                } else {
-                    const kind = view.nodeKinds[name];
-                    if (kind && deps.DIFF_TINT[kind]) {
-                        for (const p of paths) {
-                            p.style.fill = deps.DIFF_TINT[kind];
-                            p.classList.add("mtbx-heat");
-                        }
+                }
+
+                const diffKind = nodeKinds[name];
+                const heatCol = heatMap[name];
+                if (heatCol && diffKind) {
+                    // Dual-channel coexistence: Fill = Heatmap, Border = Diff (stroke + dash pattern)
+                    for (const p of paths) {
+                        p.style.fill = heatCol;
+                        p.classList.add("mtbx-heat");
                     }
+                    if (border) {
+                        border.classList.add("mtbx-diff-border");
+                        border.style.stroke = DIFF_BORDER[diffKind] || deps.DIFF_TINT[diffKind] || "#cf222e";
+                        border.style.strokeDasharray =
+                            diffKind === "removed" ? "5 3" : diffKind === "ambiguous" ? "2 2.5" : "";
+                    }
+                } else if (heatCol) {
+                    for (const p of paths) {
+                        p.style.fill = heatCol;
+                        p.classList.add("mtbx-heat");
+                    }
+                } else if (diffKind && deps.DIFF_TINT[diffKind]) {
+                    for (const p of paths) {
+                        p.style.fill = deps.DIFF_TINT[diffKind];
+                        p.classList.add("mtbx-heat");
+                    }
+                    if (border && (diffKind === "removed" || diffKind === "ambiguous")) {
+                        border.classList.add("mtbx-diff-border");
+                        border.style.stroke = DIFF_BORDER[diffKind] || deps.DIFF_TINT[diffKind];
+                        border.style.strokeDasharray = diffKind === "removed" ? "5 3" : "2 2.5";
+                    }
+                }
+
+                if (highlightedNodes.has(name) && border) {
+                    border.classList.add("mtbx-group-hl");
                 }
             }
         }
         // edges: Netron stamps each edge path with id "edge-<tensor name>"
-        for (const [tensor, info] of Object.entries(view.edgeKinds)) {
+        for (const [tensor, info] of Object.entries(edgeKinds)) {
             const el = doc.getElementById("edge-" + tensor);
             if (!el) continue;
             if (info.kind === "unchanged") {
@@ -181,7 +249,7 @@ export function netronApplyDiffView(frameId, side, view, attempt) {
         // Netron builds node DOM after the model table exists — retry until
         // rendered, otherwise the view silently lands nowhere.
         if (built === 0 && (attempt || 0) < 40) {
-            setTimeout(() => netronApplyDiffView(frameId, side, view, (attempt || 0) + 1), 400);
+            setTimeout(() => { if (seq === diffSeq[frameId]) netronApplyDiffView(frameId, side, view, (attempt || 0) + 1); }, 400);
             return;
         }
     });
@@ -240,30 +308,65 @@ export function netronWireFollow(frameId, side) {
 export function netronWireShortcuts(frameId) {
     frameReady(frameId, () => {
         const doc = deps.$(frameId).contentDocument;
-        if (!doc || doc.__mtbxKeysWired) return;
-        doc.__mtbxKeysWired = true;
-        doc.addEventListener("keydown", (e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        if (!doc) return;
+        if (!doc.__mtbxKeysWired) {
+            doc.__mtbxKeysWired = true;
+            doc.addEventListener("keydown", (e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+                    e.preventDefault();
+                    deps.openPalette();
+                } else if (e.key === "Escape") {
+                    deps.closeModals();
+                }
+            });
+        }
+        if (!doc.__mtbxCtxWired) {
+            doc.__mtbxCtxWired = true;
+            doc.addEventListener("contextmenu", (e) => {
                 e.preventDefault();
-                deps.openPalette();
-            } else if (e.key === "Escape") {
-                deps.closeModals();
-            }
-        });
+                const f = deps.$(frameId);
+                if (!f) return;
+                const r = f.getBoundingClientRect();
+                deps.openContextMenu(r.left + e.clientX, r.top + e.clientY);
+            });
+            doc.addEventListener("mousedown", () => {
+                deps.closeContextMenu();
+            });
+        }
     });
 }
 
 // Compare-mode tint entry: builds node/edge views from the DiffIR stored in
 // deps.state.compare.diff and applies them to both viewer frames.
+// Heatmaps and Diff mode are independent layers (dual-channel coexistence).
 export function netronApplyDiffTint() {
     const cmp = deps.state.compare;
     if (!cmp.useNetronCompare || !cmp.diff) return;
+    const heatMaps = deps.getCompareHeatMaps() || { a: {}, b: {} };
+    const foldedA = new Set(), foldedB = new Set();
+    const highlightedA = new Set(), highlightedB = new Set();
+    const groups = (cmp.folding && cmp.folding.groups) || [];
+    const foldedSet = cmp.foldedGroups instanceof Set ? cmp.foldedGroups : new Set();
+    for (const g of groups) {
+        if (foldedSet.has(g.group_id)) {
+            for (const id of g.node_ids_a || []) foldedA.add(id);
+            for (const id of g.node_ids_b || []) foldedB.add(id);
+        }
+        if (cmp.highlightedGroupId && cmp.highlightedGroupId === g.group_id) {
+            for (const id of g.node_ids_a || []) highlightedA.add(id);
+            for (const id of g.node_ids_b || []) highlightedB.add(id);
+        }
+    }
     if (!cmp.diffMode) {
-        // diff mode off: restore native colors on both viewers
-        netronApplyDiffView("netron-frame-a", "a",
-            { consistentNodes: new Set(), nodeKinds: {}, edgeKinds: {} });
-        netronApplyDiffView("netron-frame-b", "b",
-            { consistentNodes: new Set(), nodeKinds: {}, edgeKinds: {} });
+        // diff mode off: clear diff tint/dim/borders but keep heatmap layer independent
+        netronApplyDiffView("netron-frame-a", "a", {
+            consistentNodes: new Set(), nodeKinds: {}, edgeKinds: {},
+            heatMap: heatMaps.a || {}, foldedNodes: new Set(), highlightedNodes: new Set(),
+        });
+        netronApplyDiffView("netron-frame-b", "b", {
+            consistentNodes: new Set(), nodeKinds: {}, edgeKinds: {},
+            heatMap: heatMaps.b || {}, foldedNodes: new Set(), highlightedNodes: new Set(),
+        });
         return;
     }
     const tintOn = deps.getLayer("layer-diff");
@@ -293,10 +396,14 @@ export function netronApplyDiffTint() {
             if (aE && aE.tensor) edgeKindsA[aE.tensor] = { kind: ed.kind };
         }
     }
-    netronApplyDiffView("netron-frame-a", "a",
-        { consistentNodes: consistentA, nodeKinds: nodeKindsA, edgeKinds: edgeKindsA });
-    netronApplyDiffView("netron-frame-b", "b",
-        { consistentNodes: consistentB, nodeKinds: nodeKindsB, edgeKinds: edgeKindsB });
+    netronApplyDiffView("netron-frame-a", "a", {
+        consistentNodes: consistentA, nodeKinds: nodeKindsA, edgeKinds: edgeKindsA,
+        heatMap: heatMaps.a || {}, foldedNodes: foldedA, highlightedNodes: highlightedA,
+    });
+    netronApplyDiffView("netron-frame-b", "b", {
+        consistentNodes: consistentB, nodeKinds: nodeKindsB, edgeKinds: edgeKindsB,
+        heatMap: heatMaps.b || {}, foldedNodes: foldedB, highlightedNodes: highlightedB,
+    });
 }
 
 export function netronFocusByName(nodeName) {
