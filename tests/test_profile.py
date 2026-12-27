@@ -133,6 +133,12 @@ def test_csv_invalid():
     with pytest.raises(ProfileFormatError) as e:
         load_profile_text("node_name,duration_us\nconv_1,fast\n", "x.csv")
     assert "row 2" in str(e.value) and "number" in str(e.value)
+    with pytest.raises(ProfileFormatError) as e:
+        load_profile_text("node_name,duration_us,calls\nconv_1,5,abc\n", "x.csv")
+    assert "row 2" in str(e.value) and "calls" in str(e.value)
+    with pytest.raises(ProfileFormatError) as e:
+        load_profile_text("node_name,duration_us,calls\nconv_1,5,1.5\n", "x.csv")
+    assert "row 2" in str(e.value) and "calls" in str(e.value)
 
 
 def test_csv_extra_columns_warned():

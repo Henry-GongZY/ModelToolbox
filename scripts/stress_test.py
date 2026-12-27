@@ -3,7 +3,7 @@
 
 Measures REAL timings on THIS machine (no invented numbers):
   ONNX build -> import(GraphIR) -> JSON serialize -> match -> diff ->
-  single layout -> aligned pair layout -> HTTP round-trip (load + diff).
+  HTTP round-trip (diff).
 
 Run: .venv/bin/python scripts/stress_test.py [--sizes 1000 5000]
 """
@@ -25,7 +25,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "backend"))
 
 from modeltoolbox.diff_engine import build_diff_ir  # noqa: E402
-from modeltoolbox.layout import layout_diff_pair, layout_single  # noqa: E402
 from modeltoolbox.matcher import match_graphs  # noqa: E402
 from modeltoolbox.onnx_importer import load_onnx  # noqa: E402
 
@@ -131,12 +130,6 @@ def run_size(n: int, results: dict) -> None:
     t, diff = timeit(build_diff_ir, ir_a, ir_b, match)
     row["diff_build_s"] = round(t, 3)
     row["diff_unchanged"] = diff.summary.get("unchanged", 0)
-
-    t, la = timeit(layout_single, ir_a)
-    row["layout_single_s"] = round(t, 3)
-
-    t, (l1, l2) = timeit(layout_diff_pair, ir_a, ir_b, match.matches)
-    row["layout_pair_s"] = round(t, 3)
 
     # HTTP round-trip through the real server API
     base = "http://127.0.0.1:8765"

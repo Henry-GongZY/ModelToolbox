@@ -95,32 +95,58 @@ def _patch_lines() -> dict:
 
 
 def _apply_hunks(source: str, hunks) -> str:
-    """Apply unified-diff hunks to `source`; fail loudly on any mismatch."""
+    """Apply unified-diff hunks to `source` using exact-context relocation.
+
+    Checks the nominal hunk line first; if shifted, requires a unique exact
+    match of the hunk's old/context lines at or after `pos`. Fails loudly on
+    zero or ambiguous (>1) matches.
+    """
     src = source.splitlines()
     trailing_newline = source.endswith("\n")
     out = []
     pos = 0
     for old_start, old_count, _new_count, changes in hunks:
+        expected_old = [text for tag, text in changes if tag in (" ", "-")]
+        old_len = len(expected_old)
         # a count of 0 means "insert after line old_start"
-        start = old_start if old_count == 0 else old_start - 1
-        if start < pos or start > len(src):
+        nominal = old_start if old_count == 0 else old_start - 1
+        start = None
+        if pos <= nominal <= len(src) - old_len:
+            if src[nominal:nominal + old_len] == expected_old:
+                start = nominal
+        if start is None and old_len > 0:
+            matches = [
+                i for i in range(pos, len(src) - old_len + 1)
+                if src[i:i + old_len] == expected_old
+            ]
+            if len(matches) == 1:
+                start = matches[0]
+            elif len(matches) > 1:
+                raise NetronAssetsError(
+                    "netron.patch does not match the installed netron version "
+                    f"({netron_version()}): hunk near line {old_start} is "
+                    f"ambiguous ({len(matches)} matches). Re-generate the "
+                    "patch against the installed version."
+                )
+        if start is None:
+            if nominal < pos or nominal > len(src):
+                raise NetronAssetsError(
+                    "netron.patch does not match the installed netron version "
+                    f"({netron_version()}): hunk starts at line {old_start}, "
+                    "which is out of order. Re-generate the patch against the "
+                    "installed version."
+                )
+            sample = expected_old[0] if expected_old else ""
             raise NetronAssetsError(
                 "netron.patch does not match the installed netron version "
-                f"({netron_version()}): hunk starts at line {old_start}, "
-                "which is out of order. Re-generate the patch against the "
-                "installed version."
+                f"({netron_version()}): expected {sample!r} near line "
+                f"{old_start}. Re-generate the patch against the installed "
+                "version."
             )
         out.extend(src[pos:start])
         pos = start
         for tag, text in changes:
             if tag in (" ", "-"):
-                if pos >= len(src) or src[pos] != text:
-                    raise NetronAssetsError(
-                        "netron.patch does not match the installed netron "
-                        f"version ({netron_version()}): expected {text!r} at "
-                        f"line {pos + 1}. Re-generate the patch against the "
-                        "installed version."
-                    )
                 if tag == " ":
                     out.append(text)
                 pos += 1
@@ -148,13 +174,18 @@ def read(name: str) -> bytes:
     path = os.path.join(netron_dir(), *name.split("/"))
     try:
         with open(path, "rb") as f:
-            text = f.read().decode("utf-8")
+            data = f.read()
     except OSError as exc:
         raise NetronAssetsError(f"netron: cannot read {name}: {exc}") from exc
     if name in _PATCHED_FILES:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise NetronAssetsError(f"netron: cannot decode {name}: {exc}") from exc
         patched = _patch_lines().get(name, [])
-        text = _apply_hunks(text, patched) if patched else text
-    data = text.encode("utf-8")
+        if patched:
+            text = _apply_hunks(text, patched)
+        data = text.encode("utf-8")
     _cache[name] = data
     return data
 

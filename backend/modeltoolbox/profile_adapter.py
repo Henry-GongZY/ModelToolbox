@@ -247,8 +247,17 @@ def _load_csv(text: str, path: str) -> ProfileData:
             raise ProfileFormatError(
                 f"{where}: duration_us must be a number, got {row[idx['duration_us']]!r}")
         duration_us = _num(duration, f"{where}.duration_us") * f
-        calls = _calls(int(row[idx["calls"]]) if idx.get("calls") is not None and row[idx["calls"]].strip() else None, f"{where}.calls") \
-            if "calls" in header else 1
+        if "calls" in header and row[idx["calls"]].strip():
+            raw_calls = row[idx["calls"]].strip()
+            try:
+                calls_val = int(raw_calls)
+            except ValueError as e:
+                raise ProfileFormatError(
+                    f"{where}.calls: calls must be an integer, got {raw_calls!r}"
+                ) from e
+            calls = _calls(calls_val, f"{where}.calls")
+        else:
+            calls = 1
 
         def col(name):
             j = idx.get(name)

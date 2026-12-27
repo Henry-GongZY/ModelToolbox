@@ -11,6 +11,7 @@ Outputs:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -18,8 +19,10 @@ import sys
 import torch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "backend"))
 sys.path.insert(0, os.path.join(ROOT, "fixtures", "pytorch"))
 
+from modeltoolbox.onnx_importer import load_onnx  # noqa: E402
 from unet_models import UNet5, UNet5Stem  # noqa: E402
 
 FIXTURES = os.path.join(ROOT, "fixtures")
@@ -28,16 +31,16 @@ FIXTURES = os.path.join(ROOT, "fixtures")
 def export_onnx(model: torch.nn.Module, path: str) -> None:
     model = model.eval()
     dummy = torch.randn(1, 1, 512, 512)
+    export_kw = dict(
+        opset_version=17,
+        do_constant_folding=False,  # keep the graph structure explicit
+        input_names=["x"],
+        output_names=["y"],
+    )
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kw["dynamo"] = False
     with torch.no_grad():
-        torch.onnx.export(
-            model,
-            (dummy,),
-            path,
-            opset_version=17,
-            do_constant_folding=False,  # keep the graph structure explicit
-            input_names=["x"],
-            output_names=["y"],
-        )
+        torch.onnx.export(model, (dummy,), path, **export_kw)
     print(f"wrote {os.path.basename(path)} "
           f"({os.path.getsize(path) / 1e6:.1f} MB)")
 
@@ -50,8 +53,7 @@ def main() -> None:
     # deterministic per-node profile sample (synthetic durations)
     import random
     random.seed(11)
-    from modeltoolbox.onnx_importer import load_onnx as _lo
-    _ir = _lo(os.path.join(FIXTURES, "unet5_512.onnx"), "gen")
+    _ir = load_onnx(os.path.join(FIXTURES, "unet5_512.onnx"), "gen")
     base_us = {"Conv": 180, "Relu": 12, "MaxPool": 40, "Resize": 55, "Concat": 18,
                "Add": 15, "Constant": 0.5, "Sigmoid": 12, "Mul": 9}
     measurements = []
@@ -71,9 +73,6 @@ def main() -> None:
     print(f"wrote profile_unet5.json ({len(measurements)} records)")
 
     # quick structural self-check through our own importer
-    sys.path.insert(0, os.path.join(ROOT, "backend"))
-    from modeltoolbox.onnx_importer import load_onnx
-
     a = load_onnx(os.path.join(FIXTURES, "unet5_512.onnx"), "ua")
     b = load_onnx(os.path.join(FIXTURES, "unet5_512_stem.onnx"), "ub")
     print(f"UNet5:        {len(a.nodes)} nodes, {len(a.edges)} edges, "

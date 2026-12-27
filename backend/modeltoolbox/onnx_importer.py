@@ -81,6 +81,7 @@ def load_onnx_bytes(data: bytes, model_id: str, source_path: str = "") -> GraphI
     _attach_params(ir)
 
     build_edges(ir)
+    warnings.extend(ir.warnings)
     warnings.extend(validate_ir(ir))
     ir.warnings = warnings
     assign_fingerprints(ir, content_sha256=hashlib.sha256(data).hexdigest())
@@ -237,7 +238,6 @@ def _parse_subgraph(
 ) -> SubgraphInfo:
     sg = SubgraphInfo(attribute=id_prefix.rstrip("/"), node_count=0, edge_count=0)
     sub_nodes: List[NodeIR] = []
-    subgraph_out_holder: List[SubgraphInfo] = []
     used: set = set()
     for idx, n in enumerate(g.node):
         if n.name:
@@ -262,6 +262,7 @@ def _parse_subgraph(
             inputs=list(n.input),
             outputs=list(n.output),
         )
+        subgraph_out_holder: List[SubgraphInfo] = []
         for a in n.attribute:
             node.attributes[a.name] = _normalize_attr(
                 a, ir, warnings, level, f"{id_prefix}{nid}/", subgraph_out_holder
