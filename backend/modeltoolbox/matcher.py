@@ -170,9 +170,15 @@ def match_graphs(a: GraphIR, b: GraphIR) -> MatchResult:
             anchors_used += 1
 
     # ---- stage 1b: unique equal names --------------------------------------
+    from collections import Counter
+    fam_a = Counter(f for f in (_auto_numbered_family(n) for n in sa.nodes.values()) if f is not None)
+    fam_b = Counter(f for f in (_auto_numbered_family(n) for n in sb.nodes.values()) if f is not None)
     for uid, n in sa.nodes.items():
         if uid in pair_of_a or not n.name:
             continue
+        fam = _auto_numbered_family(n)
+        if fam is not None and fam_a.get(fam, 0) != fam_b.get(fam, 0):
+            continue  # shifted auto-numbered PyTorch op family — let Stage 2 topology match it
         if sa.name_counts.get(n.name, 0) != 1:
             continue
         vids = [vid for vid, m in sb.nodes.items()
@@ -417,6 +423,18 @@ def match_graphs(a: GraphIR, b: GraphIR) -> MatchResult:
         },
     )
     return result
+
+
+def _auto_numbered_family(n: NodeIR) -> Optional[Tuple[str, str]]:
+    """Return (scope, op_type) when a node name looks like PyTorch's auto-numbered export leaf."""
+    if not n.name:
+        return None
+    scope, _sep, leaf = n.name.rpartition("/")
+    if leaf == n.op_type or (
+        leaf.startswith(n.op_type + "_") and leaf[len(n.op_type) + 1:].isdigit()
+    ):
+        return (scope, n.op_type)
+    return None
 
 
 def _name_relation_bonus(a_name: str, b_name: str) -> float:
