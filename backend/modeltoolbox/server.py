@@ -8,8 +8,10 @@ profile files are read locally and never sent anywhere.
 from __future__ import annotations
 
 import argparse
+import html as _html
 import json
 import os
+import re as _re
 import threading
 import time
 import uuid
@@ -18,7 +20,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 from modeltoolbox import netron_assets
-from modeltoolbox.diff_engine import DiffIR, diff_models
+from modeltoolbox.diff_engine import DiffIR, build_diff_ir
 from modeltoolbox.folding import apply_folding, find_common_groups
 from modeltoolbox.matcher import match_graphs
 from modeltoolbox.onnx_importer import ModelLoadError, load_onnx, load_onnx_bytes
@@ -59,7 +61,7 @@ STORE = _Store()
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ModelToolbox/0.1"
+    server_version = "ModelToolbox/0.2"
 
     # ---- plumbing ----
     def log_message(self, fmt, *args):  # quiet by default
@@ -94,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             path = "/index.html"
         fp = os.path.normpath(os.path.join(FRONTEND_DIR, path.lstrip("/")))
-        if not fp.startswith(FRONTEND_DIR) or not os.path.isfile(fp):
+        if os.path.commonpath([FRONTEND_DIR, fp]) != FRONTEND_DIR or not os.path.isfile(fp):
             self._error(f"not found: {path}", 404, "not_found")
             return
         ctype = {
@@ -153,13 +155,12 @@ class Handler(BaseHTTPRequestHandler):
             html = body.decode("utf-8")
             model_id = (parse_qs(parsed.query).get("model") or [None])[0]
             meta = f'<meta name="version" content="{netron_assets.netron_version()}">'
-            if model_id:
+            if model_id and _re.fullmatch(r"[A-Za-z0-9_-]+", model_id):
                 # relative path: the viewer's _url() joins it with the page
                 # directory (/netron/), producing /netron/data/<id>.onnx
                 meta += ('\n<meta name="file" content="data/'
                          + model_id + '.onnx">')
-            import re as _re
-            html = _re.sub(r'<meta name="version" content=".*">', meta, html)
+            html = _re.sub(r'<meta name="version" content=".*">', lambda _m: meta, html)
             body = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", ctype)
@@ -402,15 +403,23 @@ class Handler(BaseHTTPRequestHandler):
                     raise
                 raise ModelLoadError(f"invalid uploaded model payload: {e}")
         elif path_a and path_b:
-            raw_a = open(path_a, "rb").read()
-            raw_b = open(path_b, "rb").read()
-            a = load_onnx(path_a, uuid.uuid4().hex[:12])
-            b = load_onnx(path_b, uuid.uuid4().hex[:12])
+            try:
+                with open(path_a, "rb") as f:
+                    raw_a = f.read()
+            except OSError as e:
+                raise ModelLoadError(f"cannot read model file '{path_a}': {e}") from e
+            try:
+                with open(path_b, "rb") as f:
+                    raw_b = f.read()
+            except OSError as e:
+                raise ModelLoadError(f"cannot read model file '{path_b}': {e}") from e
+            a = load_onnx_bytes(raw_a, uuid.uuid4().hex[:12], source_path=path_a)
+            b = load_onnx_bytes(raw_b, uuid.uuid4().hex[:12], source_path=path_b)
         else:
             self._error("'data_a/data_b' (uploads) or 'path_a/path_b' are required")
             return
         match = match_graphs(a, b)
-        diff = diff_models(a, b)
+        diff = build_diff_ir(a, b, match)
         folding = find_common_groups(
             a, b, match.matches,
             min_group_size=int(body.get("min_group_size", 3)),
@@ -533,11 +542,12 @@ class Handler(BaseHTTPRequestHandler):
         fmt = body.get("format", "json")
         with STORE.lock:
             rec = STORE.profiles.get(profile_id) if profile_id else None
+            ir = (STORE.models.get(rec["model_id"], {}).get("ir")
+                  if rec and rec.get("model_id") else None)
         if rec is None or rec["mapped"] is None:
             self._error("unknown profile_id (or profile was loaded without a "
                         "model so nothing was mapped)"); return
         mapped = rec["mapped"]
-        ir = STORE.models.get(rec["model_id"], {}).get("ir") if rec.get("model_id") else None
         op_by_node = {n.id: n.op_type for n in ir.nodes} if ir else {}
         from modeltoolbox import export as ex
         if fmt == "csv":
@@ -546,7 +556,7 @@ class Handler(BaseHTTPRequestHandler):
             payload, ctype, ext = ex.export_profile_markdown(mapped, op_by_node), "text/markdown", "md"
         elif fmt == "html":
             md = ex.export_profile_markdown(mapped, op_by_node).decode("utf-8")
-            payload, ctype, ext = ("<pre>" + md + "</pre>").encode(), "text/html", "html"
+            payload, ctype, ext = ("<pre>" + _html.escape(md) + "</pre>").encode("utf-8"), "text/html", "html"
         else:
             payload, ctype, ext = ex.export_profile_json(mapped), "application/json", "json"
         self.send_response(200)

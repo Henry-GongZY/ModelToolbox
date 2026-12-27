@@ -11,6 +11,8 @@ let deps = {
     toast: () => {},
     setStatusText: () => {},
     findPartner: () => null,
+    openPalette: () => {},
+    closeModals: () => {},
 };
 
 export function initBridge(d) {
@@ -23,10 +25,16 @@ const READY_TRIES = 240; // dual viewers parse slowly; give them a long window
 function frameReady(frameId, cb) {
     const f = deps.$(frameId);
     const ready = () => {
+        if (!f || !f.src) return false;
+        let expectedSearch = "";
+        try {
+            expectedSearch = new URL(f.src, window.location.href).search;
+        } catch (e) { return false; }
         let w = null;
         try {
             w = f.contentWindow;
-            if (w && w.__view__ && w.__view__._target &&
+            if (w && w.location && w.location.search === expectedSearch &&
+                w.__view__ && w.__view__._target &&
                 w.__view__._target._table && w.__view__._target._table.size > 0) {
                 cb(w);
                 return true;
@@ -195,19 +203,29 @@ export function netronFocusId(frameId, nodeName, silent) {
 let followLock = false;
 
 export function netronWireFollow(frameId, side) {
-    const f = deps.$(frameId);
-    frameReady(frameId, () => {
-        if (f.__followWired) return;
-        f.__followWired = true;
-        const doc = f.contentDocument;
+    frameReady(frameId, (w) => {
+        const doc = deps.$(frameId).contentDocument;
+        if (!doc || doc.__mtbxFollowWired) return;
+        doc.__mtbxFollowWired = true;
         doc.addEventListener("click", (ev) => {
-            const sync = deps.$("sync-view");
-            if (!sync || !sync.checked) return;
+            if (!deps.getLayer("sync-view")) return;
             if (deps.state.mode !== "compare" || !deps.state.compare.useNetronCompare) return;
             if (followLock) return;
             const g = ev.target && ev.target.closest && ev.target.closest("g.node");
             if (!g) return;
-            const name = g.getAttribute("id");
+            let name = null;
+            const table = w.__view__ && w.__view__._target && w.__view__._target._table;
+            if (table) {
+                for (const [modelNode, gnode] of table.entries()) {
+                    if (gnode && gnode.element === g && modelNode && modelNode.name) {
+                        name = modelNode.name;
+                        break;
+                    }
+                }
+            }
+            if (!name) {
+                name = (g.getAttribute("id") || "").replace(/^node-name-/, "");
+            }
             if (!name) return;
             const partner = deps.findPartner(side, name);
             if (!partner) return;
@@ -216,6 +234,22 @@ export function netronWireFollow(frameId, side) {
             netronFocusId(other, partner, true);
             setTimeout(() => { followLock = false; }, 400);
         }, true);
+    });
+}
+
+export function netronWireShortcuts(frameId) {
+    frameReady(frameId, () => {
+        const doc = deps.$(frameId).contentDocument;
+        if (!doc || doc.__mtbxKeysWired) return;
+        doc.__mtbxKeysWired = true;
+        doc.addEventListener("keydown", (e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+                e.preventDefault();
+                deps.openPalette();
+            } else if (e.key === "Escape") {
+                deps.closeModals();
+            }
+        });
     });
 }
 

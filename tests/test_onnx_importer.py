@@ -199,3 +199,64 @@ def test_load_missing_file():
     with pytest.raises(ModelLoadError) as exc:
         load_onnx("/nonexistent/model.onnx", "x")
     assert "cannot read" in str(exc.value)
+
+
+def test_build_edges_warnings_preserved():
+    # Node consumes an undefined tensor that is neither a graph input nor produced
+    node = helper.make_node("Relu", ["dangling_input"], ["y"], "r1")
+    graph = helper.make_graph(
+        [node],
+        "dangling",
+        [],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+    )
+    model = helper.make_model(graph)
+    ir = load_onnx_bytes(model.SerializeToString(), "d1")
+    assert any("dangling_input" in w and "no producer" in w for w in ir.warnings)
+
+
+def test_nested_subgraph_does_not_leak_to_sibling_nodes():
+    # Inside outer If's then_branch, node 0 is an inner If with its own subgraphs,
+    # and node 1 is a plain Relu which must NOT inherit node 0's subgraphs.
+    inner_then = helper.make_graph(
+        [helper.make_node("Identity", ["t"], ["it"], "id_t")],
+        "inner_then", [], [helper.make_tensor_value_info("it", TensorProto.FLOAT, [1])],
+    )
+    inner_else = helper.make_graph(
+        [helper.make_node("Identity", ["t"], ["ie"], "id_e")],
+        "inner_else", [], [helper.make_tensor_value_info("ie", TensorProto.FLOAT, [1])],
+    )
+    inner_if = helper.make_node(
+        "If", ["cond"], ["inner_out"], "inner_if",
+        then_branch=inner_then, else_branch=inner_else,
+    )
+    sibling_relu = helper.make_node("Relu", ["inner_out"], ["outer_out"], "sibling_relu")
+    outer_then = helper.make_graph(
+        [inner_if, sibling_relu],
+        "outer_then", [], [helper.make_tensor_value_info("outer_out", TensorProto.FLOAT, [1])],
+    )
+    outer_else = helper.make_graph(
+        [helper.make_node("Identity", ["t"], ["outer_out"], "else_id")],
+        "outer_else", [], [helper.make_tensor_value_info("outer_out", TensorProto.FLOAT, [1])],
+    )
+    outer_if = helper.make_node(
+        "If", ["cond"], ["y"], "outer_if",
+        then_branch=outer_then, else_branch=outer_else,
+    )
+    graph = helper.make_graph(
+        [outer_if],
+        "nested_test",
+        [
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            helper.make_tensor_value_info("t", TensorProto.FLOAT, [1]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+    )
+    model = helper.make_model(graph)
+    ir = load_onnx_bytes(model.SerializeToString(), "ns1")
+    outer = ir.node("outer_if")
+    then_sg = next(sg for sg in outer.subgraphs if "then_branch" in sg.attribute)
+    assert len(then_sg.nodes[0].subgraphs) == 2
+    assert then_sg.nodes[1].op_type == "Relu"
+    assert then_sg.nodes[1].subgraphs == []
+

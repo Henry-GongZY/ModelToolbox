@@ -321,3 +321,63 @@ def test_netron_assets_patched(server):
         assert False
     except urllib.error.HTTPError as e:
         assert e.code == 404
+
+
+def test_netron_binary_assets(server):
+    for asset in ("favicon.ico", "icon.png"):
+        with urllib.request.urlopen(server + f"/netron/{asset}", timeout=30) as r:
+            data = r.read()
+            assert r.status == 200 and len(data) > 0, asset
+
+
+def test_netron_apply_hunks_shifted_and_fail_loud():
+    from modeltoolbox import netron_assets
+    hunks = [(2, 3, 4, [(" ", "a"), ("-", "b"), ("+", "b2"), ("+", "b3"), (" ", "c")])]
+    # Shifted down by 3 lines -> uniquely relocated
+    shifted = "pad1\npad2\npad3\nhead\na\nb\nc\ntail\n"
+    out = netron_assets._apply_hunks(shifted, hunks)
+    assert out == "pad1\npad2\npad3\nhead\na\nb2\nb3\nc\ntail\n"
+    # Mismatched context -> fail loud
+    with pytest.raises(netron_assets.NetronAssetsError):
+        netron_assets._apply_hunks("head\na\nDIFFERENT\nc\ntail\n", hunks)
+    # Ambiguous duplicate context -> fail loud
+    with pytest.raises(netron_assets.NetronAssetsError):
+        netron_assets._apply_hunks("a\nb\nc\nx\na\nb\nc\n", hunks)
+
+
+def test_diff_nonexistent_path_returns_422(server):
+    status, body = _post(server + "/api/diff", {
+        "path_a": "/no/such_a.onnx", "path_b": fx("linear.onnx")})
+    assert status == 422
+    assert body["error"]["kind"] == "model_load_error"
+
+
+def test_export_profile_html_escaped(server):
+    import base64
+    status, m = _post(server + "/api/model/load", {"path": fx("linear.onnx")})
+    prof = {
+        "schema_version": 1,
+        "unit": "us",
+        "measurements": [
+            {"node_name": "<script>alert(1)</script>", "duration": 10.0, "calls": 1},
+        ],
+    }
+    b64 = base64.b64encode(json.dumps(prof).encode("utf-8")).decode()
+    status, p = _post(server + "/api/profile/upload", {
+        "name": "xss.json", "data_base64": b64, "model_id": m["model_id"]})
+    assert status == 200
+    ctype, payload = _download(server + "/api/export/profile", {
+        "profile_id": p["profile_id"], "format": "html"})
+    assert b"<script>" not in payload
+    assert b"&lt;script&gt;alert(1)&lt;/script&gt;" in payload
+
+
+def test_netron_model_id_injection_ignored(server):
+    import urllib.parse
+    bad = urllib.parse.quote('bad"\'><script>', safe="")
+    with urllib.request.urlopen(server + "/netron/?model=" + bad, timeout=30) as r:
+        html = r.read().decode("utf-8")
+    assert r.status == 200
+    assert "<script>" not in html
+    assert 'name="file"' not in html
+

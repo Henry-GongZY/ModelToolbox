@@ -6,18 +6,21 @@
 import { apiPost, apiGet, apiDownload } from "./api.js";
 import { initBridge, netronApplyHeat, netronApplyDiffTint, netronFocusId,
          netronFocusByName, netronHideChrome, netronWireFollow,
-         netronSetConsistentOpacity } from "./mtbx-bridge.js";
+         netronWireShortcuts, netronSetConsistentOpacity } from "./mtbx-bridge.js";
 
 const $ = (id) => document.getElementById(id);
 
 const state = {
   mode: "browse", // browse | compare | pytorch
-  browse: { modelId: null, ir: null, meta: null, profileId: null, mapped: null },
+  browse: {
+    modelId: null, ir: null, meta: null, profileId: null, mapped: null,
+    heatOn: false, heatMode: "duration",
+  },
   compare: {
     diffId: null, diff: null, match: null, folding: null,
     aModelId: null, bModelId: null, nodesA: {}, nodesB: {},
     navIdx: -1, mappedA: null, mappedB: null, nameA: "", nameB: "",
-    useNetronCompare: true, diffMode: true,
+    useNetronCompare: true, diffMode: true, diffTint: true, syncView: true,
     consistentOpacity: 0.25,
   },
   pytorch: { result: null, view: "overview", selected: null },
@@ -41,6 +44,12 @@ initBridge({
   toast,
   setStatusText,
   findPartner,
+  openPalette,
+  closeModals: () => {
+    closeCtxMenu();
+    $("dlg-compare").classList.add("hidden");
+    closePalette();
+  },
 });
 
 // ---------- tiny helpers ----------
@@ -76,6 +85,7 @@ function fileToBase64(file) {
   });
 }
 function openProps() { $("props").classList.remove("hidden"); }
+$("props-close").addEventListener("click", () => $("props").classList.add("hidden"));
 
 const DIFF_BADGE = {
   added: "A", removed: "D", op_changed: "M", attr_changed: "M",
@@ -113,8 +123,9 @@ function setMode(mode) {
   $("single-wrap").classList.toggle("hidden", mode !== "browse");
   $("dual-wrap").classList.toggle("hidden", mode !== "compare");
   $("compare-header").classList.toggle("hidden", mode !== "compare");
-  $("diff-nav").classList.toggle("hidden", mode !== "compare");
+  $("diff-nav").classList.toggle("hidden", !(mode === "compare" && state.compare.diffMode));
   if (mode === "compare") setLayer("layer-diff", true);
+  if (mode === "browse" && state.browse.modelId) applyBrowseNetronView();
   $("sb-right").textContent =
     mode === "compare" ? `对比 · A ${state.compare.nameA} ⇄ B ${state.compare.nameB}`
     : mode === "pytorch" ? "PyTorch 层级"
@@ -146,6 +157,15 @@ function findPartner(side, nodeId) {
 }
 
 // ---------- model loading (browse = official Netron viewer) ----------
+function applyBrowseNetronView() {
+  const mid = state.browse.modelId;
+  const f = $("netron-frame");
+  if (!mid || !f) return;
+  const url = "/netron/?model=" + mid;
+  if (!f.src || !f.src.endsWith(url)) f.src = url;
+  netronWireShortcuts("netron-frame");
+}
+
 async function openModelFile(file) {
   if (!file) return;
   setStatusText(`加载 ${file.name}…`);
@@ -154,7 +174,10 @@ async function openModelFile(file) {
     const t0 = performance.now();
     const res = await apiPost("/api/model/upload", { name: file.name, data_base64: b64 });
     const ms = Math.round(performance.now() - t0);
-    state.browse = { modelId: res.model_id, ir: res.ir, meta: res.meta, profileId: null, mapped: null };
+    state.browse = {
+      modelId: res.model_id, ir: res.ir, meta: res.meta, profileId: null, mapped: null,
+      heatOn: false, heatMode: "duration",
+    };
     setMode("browse");
     setStatusText(`${res.meta.name} — ${res.meta.node_count} 节点 / ${res.meta.edge_count} 边 (${ms}ms)`);
     if ((res.meta.warnings || []).length) {
@@ -202,6 +225,7 @@ async function openProfileFile(file, target) {
       else state.compare.mappedB = res.mapped;
     }
     setLayer("layer-heat", true);
+    refreshLayerPanel();
     refreshLayers();
     const note = `${file.name}: ${Object.keys(res.mapped.per_node).length} 映射 / ${res.mapped.unmapped.length} 未映射` +
       (res.mapped.model_fingerprint_matched === false ? " · ⚠ 指纹不匹配" : "");
@@ -263,7 +287,7 @@ function applyDiffResult(res, ms, nameA, nameB) {
     aModelId: res.a_model_id, bModelId: res.b_model_id,
     nodesA: res.nodes_a || {}, nodesB: res.nodes_b || {},
     mappedA: null, mappedB: null, nameA, nameB,
-    navIdx: -1, useNetronCompare: true, diffMode: true,
+    navIdx: -1, useNetronCompare: true, diffMode: true, diffTint: true,
   });
   state.detailCache = { a: {}, b: {} };
   $("cmp-head-a").innerHTML = `A: <span>${esc(nameA)}</span>`;
@@ -290,6 +314,8 @@ function applyCompareNetronViews() {
   netronHideChrome("netron-frame-b");
   netronWireFollow("netron-frame-a", "a");
   netronWireFollow("netron-frame-b", "b");
+  netronWireShortcuts("netron-frame-a");
+  netronWireShortcuts("netron-frame-b");
   netronApplyDiffTint();
   netronSetConsistentOpacity(cmp.consistentOpacity);
 }
@@ -358,6 +384,29 @@ async function runCompareWithFiles(fa, fb) {
 }
 
 // ---------- diff UI ----------
+function renderDiffDetail(nd) {
+  const el = $("diff-detail");
+  if (!el) return;
+  if (!nd) { el.innerHTML = ""; return; }
+  const changesHtml = (nd.changes || []).length
+    ? "<h4>字段变化</h4><table>" + nd.changes.map((c) =>
+      `<tr><td>${esc(c.field)}</td><td><code>${esc(JSON.stringify(c.before))}</code> → <code>${esc(JSON.stringify(c.after))}</code></td></tr>`
+    ).join("") + "</table>"
+    : "";
+  const evHtml = (nd.evidence || []).length
+    ? "<h4>匹配依据</h4><p>" + nd.evidence.map((ev) => esc(ev)).join("<br>") + "</p>"
+    : "";
+  el.innerHTML =
+    `<h4>差异详情</h4>` +
+    kvTable([
+      ["类型", `${DIFF_BADGE[nd.kind] || "M"} ${nd.kind}`],
+      ["A", nd.a_display || "—"],
+      ["B", nd.b_display || "—"],
+      ["置信度", nd.confidence != null ? nd.confidence.toFixed(2) : "—"],
+      ["说明", nd.explanation || "—"],
+    ]) + changesHtml + evHtml;
+}
+
 function renderDiffSummary() {
   if (!state.compare.diffMode) { $("props").classList.add("hidden"); return; }
   const d = state.compare.diff;
@@ -371,13 +420,26 @@ function renderDiffSummary() {
   $("props-title").textContent = "差异摘要";
   $("props-body").innerHTML =
     kvTable(rows) + `<p>${d.topology_identical ? "拓扑指纹一致" : "拓扑指纹不一致"}</p>` +
+    `<div id="diff-detail"></div>` +
     (interesting.length
       ? "<h4>差异列表</h4><table>" + interesting.map((nd, i) =>
         `<tr style="cursor:pointer" data-i="${i}"><td>${DIFF_BADGE[nd.kind] || "M"} ${esc(nd.kind)}</td><td>${esc(nd.a_display || nd.b_display)}</td></tr>`).join("") + "</table>"
       : "<p>无结构差异 🎉</p>");
   $("props-body").querySelectorAll("tr[data-i]").forEach((el) =>
     el.addEventListener("click", () => gotoDiff(parseInt(el.dataset.i, 10))));
-  $("diff-nav-pos").textContent = `0/${interesting.length}`;
+  if (state.compare.navIdx >= 0 && state.compare.navIdx < interesting.length) {
+    highlightDiffRow(state.compare.navIdx);
+    renderDiffDetail(interesting[state.compare.navIdx]);
+    $("diff-nav-pos").textContent = `${state.compare.navIdx + 1}/${interesting.length}`;
+  } else {
+    $("diff-nav-pos").textContent = `0/${interesting.length}`;
+  }
+}
+
+function highlightDiffRow(idx) {
+  $("props-body").querySelectorAll("tr[data-i]").forEach((tr) => {
+    tr.style.background = parseInt(tr.dataset.i, 10) === idx ? "var(--hover)" : "";
+  });
 }
 
 function gotoDiff(i) {
@@ -386,10 +448,13 @@ function gotoDiff(i) {
   state.compare.navIdx = ((i % list.length) + list.length) % list.length;
   const nd = list[state.compare.navIdx];
   $("diff-nav-pos").textContent = `${state.compare.navIdx + 1}/${list.length}`;
+  highlightDiffRow(state.compare.navIdx);
+  renderDiffDetail(nd);
   if (nd.a_node_id) netronFocusId("netron-frame-a", nd.a_node_id, true);
   if (nd.b_node_id) netronFocusId("netron-frame-b", nd.b_node_id, true);
 }
 $("diff-summary-btn").addEventListener("click", () => {
+  if (!state.compare.diffMode) { toast("请先开启 Diff 模式"); return; }
   const p = $("props");
   if (p.classList.contains("hidden")) { renderDiffSummary(); openProps(); }
   else { p.classList.add("hidden"); }
@@ -399,12 +464,24 @@ $("diff-next").addEventListener("click", () => gotoDiff(state.compare.navIdx + 1
 
 // ---------- layers & heat ----------
 function getLayer(id) {
+  if (id === "layer-heat") return !!state.browse.heatOn;
+  if (id === "heat-mode") return state.browse.heatMode || "duration";
+  if (id === "layer-diff") return !!state.compare.diffTint;
+  if (id === "sync-view") return !!state.compare.syncView;
+  if (id === "layer-diff-mode") return !!state.compare.diffMode;
   const el = $(id);
   return el ? el.checked : false;
 }
-function setLayer(id, checked) {
+function setLayer(id, val) {
+  if (id === "layer-heat") state.browse.heatOn = !!val;
+  else if (id === "heat-mode") state.browse.heatMode = String(val || "duration");
+  else if (id === "layer-diff") state.compare.diffTint = !!val;
+  else if (id === "sync-view") state.compare.syncView = !!val;
+  else if (id === "layer-diff-mode") state.compare.diffMode = !!val;
   const el = $(id);
-  if (el) el.checked = checked;
+  if (!el) return;
+  if (el.tagName === "SELECT") el.value = String(val);
+  else el.checked = !!val;
 }
 
 function heatStyles(mapped, mode) {
@@ -442,14 +519,15 @@ function refreshLayerPanel() {
       rows.push(["layer-heat", "性能热力图", getLayer("layer-heat")]);
     }
     if (mode === "compare") {
-      rows.push(["layer-diff-mode", "Diff 模式", state.compare.diffMode]);
+      rows.push(["layer-diff-mode", "Diff 模式", getLayer("layer-diff-mode")]);
       if (state.compare.diffMode) {
         rows.push(["layer-diff", "Diff 染色", getLayer("layer-diff")]);
         rows.push(["slider-consistent", "一致部分透明度", state.compare.consistentOpacity]);
-        rows.push(["sync-view", "点击跟随对侧", getLayer("sync-view") !== false]);
+        rows.push(["sync-view", "点击跟随对侧", getLayer("sync-view")]);
       }
     }
-    const heatOn = getLayer("layer-heat");
+    const heatOn = mode === "browse" && getLayer("layer-heat");
+    const heatMode = getLayer("heat-mode");
     $("lp-toggles").innerHTML = rows.map(([id, label, checked]) => {
       if (id === "slider-consistent") {
         return `<label class="lp-toggle">一致部分透明度
@@ -461,22 +539,26 @@ function refreshLayerPanel() {
     }).join("") +
       (heatOn ? `<label class="lp-toggle" style="color:var(--muted)">着色依据
         <select id="heat-mode" class="menu-select" style="margin-left:auto">
-          <option value="duration" selected>耗时</option>
-          <option value="share">占比</option>
+          <option value="duration" ${heatMode === "duration" ? "selected" : ""}>耗时</option>
+          <option value="share" ${heatMode === "share" ? "selected" : ""}>占比</option>
         </select></label>` : "");
     for (const [id] of rows) {
       const el = $(id);
       if (!el) continue;
       el.addEventListener("change", () => {
         if (id === "layer-diff-mode") {
-          state.compare.diffMode = el.checked;
+          setLayer("layer-diff-mode", el.checked);
+          $("diff-nav").classList.toggle("hidden", !(state.mode === "compare" && el.checked));
           refreshLayers();
           refreshLayerPanel();
           if (el.checked) { renderDiffSummary(); }
           else { $("props").classList.add("hidden"); }
           return;
         }
-        if (id === "layer-heat" || id === "layer-diff") refreshLayers();
+        if (id === "slider-consistent") return;
+        setLayer(id, el.checked);
+        if (id === "layer-heat") { refreshLayerPanel(); refreshLayers(); }
+        else if (id === "layer-diff") { refreshLayers(); }
       });
       el.addEventListener("input", () => {
         if (id === "slider-consistent") {
@@ -488,7 +570,10 @@ function refreshLayerPanel() {
       });
     }
     const hm = $("heat-mode");
-    if (hm) hm.addEventListener("change", refreshLayers);
+    if (hm) hm.addEventListener("change", () => {
+      setLayer("heat-mode", hm.value);
+      refreshLayers();
+    });
     panel.classList.remove("hidden");
   } else {
     panel.classList.add("hidden");
@@ -641,7 +726,11 @@ function paletteActions() {
     for (const f of ["json", "csv", "md", "html"]) {
       acts.push({ icon: "↧", label: `导出 Diff ${f.toUpperCase()}`, run: () => exportAs(f) });
     }
-    acts.push({ icon: "▤", label: "差异摘要", run: renderDiffSummary });
+    acts.push({ icon: "▤", label: "差异摘要", run: () => {
+      if (!state.compare.diffMode) { toast("请先开启 Diff 模式"); return; }
+      renderDiffSummary();
+      openProps();
+    }});
   }
   if (state.browse.profileId) {
     acts.push({ icon: "↧", label: "导出 Profile JSON", run: () => exportAs("pjson") });
@@ -811,7 +900,7 @@ function renderPtMain() {
 
 function showPtDetail(path) {
   const res = state.pytorch.result;
-  if (!path || !res || !res.ok) { $("props").classList.add("hidden"); return; }
+  if (path == null || !res || !res.ok) { $("props").classList.add("hidden"); return; }
   const flat = flattenClient(res.module_tree, 0);
   const n = flat.find((x) => x.path === path);
   if (!n) return;
@@ -844,8 +933,8 @@ window.addEventListener("keydown", (e) => {
 });
 
 // ---------- debug/test hook ----------
-window.__mtbx = { state, applyCompareNetronViews, netronApplyDiffTint,
-  netronFocusId, refreshLayers, refreshLayerPanel };
+window.__mtbx = { state, applyBrowseNetronView, applyCompareNetronViews,
+  netronApplyDiffTint, netronFocusId, refreshLayers, refreshLayerPanel };
 
 // ---------- init ----------
 (async function init() {
