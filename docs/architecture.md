@@ -4,23 +4,23 @@
 
 ## 1. 总体形态
 
-本地单机工具，两部分：
+本地单机工具，两部分（前端静态文件随 Python 包分发）：
 
-- **Python 后端**（`backend/modeltoolbox/`，包名 `modeltoolbox`）：ONNX/PyTorch 解析、Graph IR、匹配、Diff、折叠、profile 适配/映射、布局、导出、HTTP API。核心逻辑**不依赖前端**，全部可单元测试。
-- **前端**（`frontend/`，零构建 vanilla JS ES modules + SVG）：图交互、diff/热力图图层、详情面板。
+- **Python 后端**（`backend/modeltoolbox/`，包名 `modeltoolbox`）：ONNX/PyTorch 解析、Graph IR、匹配、Diff、折叠、profile 适配/映射、导出、Netron 资源加载与内存去遥测补丁、HTTP API。核心逻辑**不依赖前端**，全部可单元测试。
+- **前端**（`backend/modeltoolbox/frontend/`，零构建 vanilla JS ES modules）：通过同源 iframe 托管官方 Netron viewer（Browse 单实例 / Compare 双并排实例），由 `mtbx-bridge.js` 叠加 Diff 染色/边框、热力图、折叠组高亮/淡出、点击跟随与快捷键/右键菜单转发；PyTorch 模块树与 FX 算子图使用原生 HTML 渲染。
 
-**运行方式**: `python -m modeltoolbox.server --port 8765`（stdlib `http.server` + ThreadingHTTPServer，无第三方 web 依赖），浏览器打开 `http://localhost:8765`。
+**运行方式**: `modeltoolbox --port 8765` 或 `python -m modeltoolbox.server --port 8765`（stdlib `http.server` + `ThreadingHTTPServer`，无第三方 web 依赖），浏览器打开 `http://127.0.0.1:8765`。
 
 ## 2. 关键技术决策（含理由）
 
 | 决策 | 选择 | 理由 |
 |---|---|---|
-| ONNX 解析 | `onnx` 官方包 (1.19) | 标准、可靠；手写 protobuf 解析作为降级路径不必要（环境有网络）。 |
+| ONNX 解析 | `onnx` 官方包 | 标准、可靠；保留嵌套子图元信息与 shape 推断告警。 |
+| 图渲染与布局 | 官方 `netron` pip 包（`netron>=9.3.5,<10`）+ `netron_assets.py` | 复用成熟算子级图渲染与布局，运行时内存去遥测补丁（`netron.patch`），仓库不 vendor 前端副本。 |
 | 后端框架 | stdlib `http.server`，无 FastAPI | 减少依赖面；API 简单（JSON in/out），stdlib 可测试性足够。 |
-| 前端框架 | vanilla JS ES modules，无构建步骤 | 空仓库、追求"可启动、可测试"的可靠性上限；React/Vite 收益主要是 DX，代价是构建链风险。类型用 JSDoc 注释约束关键数据形状。 |
-| 渲染 | SVG + 视口裁剪（culling） | 节点需 DOM 级 hover/点击/样式切换；配合"只渲染可见节点"满足 5k 规模（阶段G实测验证，若不达标再换 Canvas/WebGL）。 |
-| 布局 | 自研分层布局（Sugiyama-lite：拓扑分层 → barycenter 排序 → 坐标分配） | 双模型对齐布局需要与 match ID 深度耦合，通用图库反而难定制；规模可测。 |
-| PyTorch 导入 | 子进程 worker（`pytorch_worker.py`）+ JSON IPC | Python 源码属可执行代码：隔离、超时、异常完整捕获（安全模型见 §5）。 |
+| 前端框架 | vanilla JS ES modules，无构建步骤 | 零构建、即开即用，逻辑集中于 `app.js` / `mtbx-bridge.js` / `api.js`。 |
+| 双图层叠加 | `mtbx-bridge.js` 注入 CSS 与 DOM 标记 | Compare 模式下热力填充（`.mtbx-heat`）与 Diff 边框/虚线（`.mtbx-diff-border`）通道正交，支持独立开关与同时开启。 |
+| PyTorch 导入 | 子进程 worker（`pytorch_worker.py`）+ JSON IPC | Python 源码属可执行代码：隔离、超时、异常完整捕获（安全模型见 §6）；`is_torch_available()` 缓存探测结果。 |
 | 存储/会话 | 后端内存 session + 惰性重解析 | 本地工具，无持久化需求；模型指纹记录在 IR 供 profile 关联。 |
 
 ## 3. 核心模块（强制分离）
@@ -30,19 +30,26 @@ backend/modeltoolbox/
   ir.py               # Graph IR: dataclass + to_json/from_json，schema_version
   onnx_importer.py    # ONNX ModelProto -> GraphIR（shape inference 部分失败容忍）
   pytorch_worker.py   # 子进程内运行: torch 脚本解析 nn.Module 层级 / FX 图
-  pytorch_importer.py # 父进程侧: 子进程管理、超时、诊断、降级
+  pytorch_importer.py # 父进程侧: 子进程管理、超时、诊断、降级与 torch 探测缓存
   matcher.py          # 多阶段锚点+传播匹配，置信度/歧义标注（纯算法）
   diff_engine.py      # Diff IR 构造: 差异分类、字段级变化、解释文本（纯算法）
   folding.py          # 公共连通区域折叠/展开，group_id 管理
   profile_adapter.py  # 标准 JSON/CSV -> ProfileRecord 列表（单位/校验）
   profile_mapper.py   # ProfileRecord -> 节点映射（可靠度分级），状态追踪
-  layout.py           # 单图分层布局 + 双图对齐布局（基于 match_id）
+  netron_assets.py    # 从 site-packages 读取 Netron 资源并应用严格上下文去遥测补丁
   export.py           # diff/profile 导出 JSON/CSV/HTML/MD
-  server.py           # HTTP API + 内存 session
+  server.py           # HTTP API + /netron 路由 + 内存 session
+  frontend/
+    index.html        # 壳页面（欢迎页、双 iframe、抽屉、命令面板、图层面板）
+    styles.css        # UI 与 Netron 叠加/FX 视图样式
+    api.js            # 轻量 fetch 封装
+    mtbx-bridge.js    # 同源 Netron iframe 桥接（染色/热力/折叠高亮/跟随/快捷键与右键转发）
+    app.js            # 应用状态、交互、Profile 追溯与 Delta、FX 详细视图
+    netron.patch      # 移除 GA/ipinfo/consent 的补丁
 ```
 
-数据流：`文件 → Importer → GraphIR(JSON) → [Matcher → DiffIR] → Layout → 前端渲染`；
-`profile 文件 → Adapter → ProfileRecord[] → Mapper → 节点性能标注 → 热力图图层`。
+数据流：`文件 → Importer → GraphIR(JSON) → [Matcher → DiffIR / Folding] → 前端 → mtbx-bridge.js 叠加至 Netron iframe`；
+`profile 文件 → Adapter → ProfileRecord[] → Mapper → 热点/追溯/Delta 面板 & 热力图图层`。
 
 ## 4. Graph IR 约定（schema_version = 1）
 
