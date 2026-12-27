@@ -15,8 +15,12 @@ import json
 import signal
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+_TORCH_AVAILABLE_CACHE: Optional[bool] = None
+_TORCH_CACHE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -43,16 +47,23 @@ class PyTorchResult:
     warnings: List[str]
 
 
-def is_torch_available() -> bool:
-    """Probe torch availability in a throwaway worker subprocess."""
+def is_torch_available(force_refresh: bool = False) -> bool:
+    """Probe torch availability in a throwaway worker subprocess (cached)."""
+    global _TORCH_AVAILABLE_CACHE
+    with _TORCH_CACHE_LOCK:
+        if not force_refresh and _TORCH_AVAILABLE_CACHE is not None:
+            return _TORCH_AVAILABLE_CACHE
     try:
         proc = subprocess.run(
             [sys.executable, "-c", "import torch; print(torch.__version__)"],
             capture_output=True, timeout=120,
         )
-        return proc.returncode == 0
+        available = proc.returncode == 0
     except Exception:
-        return False
+        available = False
+    with _TORCH_CACHE_LOCK:
+        _TORCH_AVAILABLE_CACHE = available
+    return available
 
 
 def _validate(spec: PyTorchImportSpec) -> Optional[str]:
