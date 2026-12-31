@@ -31,23 +31,23 @@ def _module_tree(module, leaf_rules: List[Dict[str, str]]) -> Dict[str, Any]:
                 return True
         return False
 
-    def params_meta(mod):
+    def params_meta(mod, recurse=False):
         count = 0
-        for p in mod.parameters(recurse=False):
+        for p in mod.parameters(recurse=recurse):
             try:
                 count += p.numel()
             except Exception:
                 pass
         return count
 
-    def bytes_meta(mod):
+    def bytes_meta(mod, recurse=False):
         total = 0
-        for p in mod.parameters(recurse=False):
+        for p in mod.parameters(recurse=recurse):
             try:
                 total += p.numel() * p.element_size()
             except Exception:
                 pass
-        for b in mod.buffers(recurse=False):
+        for b in mod.buffers(recurse=recurse):
             try:
                 total += b.numel() * b.element_size()
             except Exception:
@@ -56,17 +56,18 @@ def _module_tree(module, leaf_rules: List[Dict[str, str]]) -> Dict[str, Any]:
 
     def walk(mod, path: str) -> Dict[str, Any]:
         cls_name = type(mod).__name__
+        leaf = bool(path) and is_leaf(path, cls_name)
         node: Dict[str, Any] = {
             "path": path,
             "class_name": cls_name,
             "module_type": cls_name,
-            "param_count": params_meta(mod),
-            "param_bytes": bytes_meta(mod),
-            "buffer_count": len(list(mod.buffers(recurse=False))),
+            "param_count": params_meta(mod, leaf),
+            "param_bytes": bytes_meta(mod, leaf),
+            "buffer_count": len(list(mod.buffers(recurse=leaf))),
             "is_leaf": False,
             "children": [],
         }
-        if path and is_leaf(path, cls_name):
+        if leaf:
             node["is_leaf"] = True
             return node
         children = []
@@ -76,7 +77,10 @@ def _module_tree(module, leaf_rules: List[Dict[str, str]]) -> Dict[str, Any]:
         node["children"] = children
         return node
 
-    return walk(module, "")
+    tree = walk(module, "")
+    # Module.parameters deduplicates tied parameters across siblings.
+    tree["total_param_count"] = params_meta(module, recurse=True)
+    return tree
 
 
 def _fx_graph(module) -> Optional[Dict[str, Any]]:

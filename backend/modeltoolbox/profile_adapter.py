@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import json
 import os
 from dataclasses import dataclass, field
@@ -68,20 +69,31 @@ class ProfileData:
     warnings: List[str] = field(default_factory=list)
 
 
-def _num(v: Any, where: str) -> float:
+def _num(v: Any, where: str, factor: float = 1.0) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise ProfileFormatError(f"{where}: duration must be a number, got {v!r}")
     if v < 0:
         raise ProfileFormatError(f"{where}: duration must be >= 0, got {v}")
-    return float(v)
+    try:
+        value = float(v) * factor
+    except OverflowError as exc:
+        raise ProfileFormatError(f"{where}: duration is too large") from exc
+    if not math.isfinite(value):
+        raise ProfileFormatError(f"{where}: duration must be finite after conversion to us")
+    return value
+
+
+def _check_total(records: List[ProfileRecord]) -> None:
+    if not math.isfinite(sum(r.duration_us for r in records)):
+        raise ProfileFormatError("total duration exceeds finite range")
 
 
 def _calls(v: Any, where: str) -> int:
     if v is None:
         return 1
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
     if isinstance(v, bool) or not isinstance(v, int):
-        if isinstance(v, float) and v.is_integer():
-            return int(v)
         raise ProfileFormatError(f"{where}: calls must be an integer, got {v!r}")
     if v < 0:
         raise ProfileFormatError(f"{where}: calls must be >= 0, got {v}")
@@ -153,7 +165,7 @@ def _load_json(text: str, path: str) -> ProfileData:
     base_factor = _unit_factor(unit, "global unit")
     e2e = doc.get("end_to_end_us")
     if e2e is not None:
-        e2e = _num(e2e, "'end_to_end_us'") * base_factor
+        e2e = _num(e2e, "'end_to_end_us'", base_factor)
 
     records: List[ProfileRecord] = []
     for i, m in enumerate(measurements):
@@ -165,7 +177,7 @@ def _load_json(text: str, path: str) -> ProfileData:
         factor = _unit_factor(rec_unit, f"{where}.unit") if rec_unit != unit else base_factor
         if "duration" not in m:
             raise ProfileFormatError(f"{where}: missing 'duration'")
-        duration_us = _num(m.get("duration"), f"{where}.duration") * factor
+        duration_us = _num(m.get("duration"), f"{where}.duration", factor)
         calls = _calls(m.get("calls"), f"{where}.calls")
 
         node_id = m.get("node_id")
@@ -191,6 +203,7 @@ def _load_json(text: str, path: str) -> ProfileData:
             fused=fused, kernel_name=kernel_name,
         ))
 
+    _check_total(records)
     return ProfileData(
         schema_version=schema,
         source_path=path,
@@ -246,7 +259,7 @@ def _load_csv(text: str, path: str) -> ProfileData:
         except ValueError:
             raise ProfileFormatError(
                 f"{where}: duration_us must be a number, got {row[idx['duration_us']]!r}")
-        duration_us = _num(duration, f"{where}.duration_us") * f
+        duration_us = _num(duration, f"{where}.duration_us", f)
         if "calls" in header and row[idx["calls"]].strip():
             raw_calls = row[idx["calls"]].strip()
             try:
@@ -284,6 +297,7 @@ def _load_csv(text: str, path: str) -> ProfileData:
             fused=fused, kernel_name=kernel_name,
         ))
 
+    _check_total(records)
     return ProfileData(
         schema_version=1,
         source_path=path,

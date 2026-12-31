@@ -24,6 +24,7 @@ from modeltoolbox.ir import (
     assign_fingerprints,
     build_edges,
     validate_ir,
+    topology_fingerprint,
 )
 
 
@@ -188,6 +189,7 @@ def _normalize_attr(
     level: int,
     id_prefix: str,
     subgraph_out: List[SubgraphInfo],
+    scope: Dict[str, int],
 ) -> Any:
     t = attr.type
     if t == onnx.AttributeProto.INT:
@@ -220,22 +222,33 @@ def _normalize_attr(
             for t2 in attr.tensors
         ]
     if t == onnx.AttributeProto.GRAPH:
-        sg = _parse_subgraph(attr.g, ir, warnings, level + 1, f"{id_prefix}{attr.name}/")
+        sg, digest = _parse_subgraph(attr.g, ir, warnings, level + 1, f"{id_prefix}{attr.name}/", scope)
         subgraph_out.append(sg)
-        return {"__subgraph__": attr.name, "nodes": sg.node_count}
+        return {"__subgraph__": attr.name, "nodes": sg.node_count, "topology": digest}
     if t == onnx.AttributeProto.GRAPHS:
         infos = []
         for gi, g in enumerate(attr.graphs):
-            sg = _parse_subgraph(g, ir, warnings, level + 1, f"{id_prefix}{attr.name}{gi}/")
+            sg, digest = _parse_subgraph(g, ir, warnings, level + 1, f"{id_prefix}{attr.name}{gi}/", scope)
             subgraph_out.append(sg)
-            infos.append({"nodes": sg.node_count})
+            infos.append({"nodes": sg.node_count, "topology": digest})
         return {"__subgraphs__": attr.name, "branches": infos}
     return f"<unhandled attr type {t}: {str(attr)[:80]}>"
 
 
+def _scope(graph: onnx.GraphProto, outer: Dict[str, int]) -> Dict[str, int]:
+    """Assign positional identities to tensors captured by inner graphs."""
+    scope = dict(outer)
+    names = [v.name for v in graph.input] + [v.name for v in graph.initializer]
+    names.extend(name for node in graph.node for name in node.output if name)
+    for index, name in enumerate(names, start=max(outer.values(), default=-1) + 1):
+        scope[name] = index
+    return scope
+
+
 def _parse_subgraph(
-    g: onnx.GraphProto, ir: GraphIR, warnings: List[str], level: int, id_prefix: str
-) -> SubgraphInfo:
+    g: onnx.GraphProto, ir: GraphIR, warnings: List[str], level: int, id_prefix: str, outer: Dict[str, int]
+) -> Tuple[SubgraphInfo, str]:
+    scope = _scope(g, outer)
     sg = SubgraphInfo(attribute=id_prefix.rstrip("/"), node_count=0, edge_count=0)
     sub_nodes: List[NodeIR] = []
     used: set = set()
@@ -265,7 +278,7 @@ def _parse_subgraph(
         subgraph_out_holder: List[SubgraphInfo] = []
         for a in n.attribute:
             node.attributes[a.name] = _normalize_attr(
-                a, ir, warnings, level, f"{id_prefix}{nid}/", subgraph_out_holder
+                a, ir, warnings, level, f"{id_prefix}{nid}/", subgraph_out_holder, scope
             )
         node.subgraphs = subgraph_out_holder[:]
         sub_nodes.append(node)
@@ -275,13 +288,20 @@ def _parse_subgraph(
     shell = GraphIR(model_id=ir.model_id, name="subgraph")
     shell.inputs = [_value_info_from_proto(vi) for vi in g.input]
     shell.outputs = [_value_info_from_proto(vi) for vi in g.output]
+    _load_initializers(g, shell)
     shell.nodes = sub_nodes
     build_edges(shell)
     sg.edges = shell.edges
     sg.edge_count = len(shell.edges)
     sg.inputs = shell.inputs
     sg.outputs = shell.outputs
-    return sg
+    # Captures are not declared inputs. Keep their lexical source identity
+    # without including user-provided names in the topology digest.
+    local = {v.name for v in shell.inputs} | {p.name for p in shell.initializers}
+    for edge in shell.edges:
+        if not edge.src and edge.tensor not in local and edge.tensor in outer:
+            edge.src_port = len(shell.inputs) + outer[edge.tensor]
+    return sg, topology_fingerprint(shell)
 
 
 # ---- nodes ----------------------------------------------------------------
@@ -290,6 +310,7 @@ def _parse_subgraph(
 def _load_nodes(
     graph: onnx.GraphProto, ir: GraphIR, warnings: List[str], level: int, id_prefix: str
 ) -> None:
+    scope = _scope(graph, {})
     used: set = set()
     for idx, n in enumerate(graph.node):
         if n.name:
@@ -316,7 +337,7 @@ def _load_nodes(
         )
         subs: List[SubgraphInfo] = []
         for a in n.attribute:
-            node.attributes[a.name] = _normalize_attr(a, ir, warnings, level, f"{id_prefix}{nid}/", subs)
+            node.attributes[a.name] = _normalize_attr(a, ir, warnings, level, f"{id_prefix}{nid}/", subs, scope)
         node.subgraphs = subs
         ir.nodes.append(node)
 

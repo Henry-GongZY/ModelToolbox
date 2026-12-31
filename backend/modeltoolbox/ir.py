@@ -260,9 +260,9 @@ def build_edges(ir: GraphIR) -> None:
             else:
                 producers[t] = (n.id, port)
 
-    graph_inputs = {v.name for v in ir.inputs}
-    input_like = graph_inputs | {p.name for p in ir.initializers}
-    consumed = set()
+    # Boundary ports preserve declared order, independent of tensor names.
+    input_ports = {v.name: i for i, v in enumerate(ir.inputs)}
+    input_like = set(input_ports) | {p.name for p in ir.initializers}
     edges: List[EdgeIR] = []
 
     def add_edge(src: str, src_port: int, dst: str, dst_port: int, tensor: str) -> None:
@@ -273,11 +273,10 @@ def build_edges(ir: GraphIR) -> None:
         for port, t in enumerate(n.inputs):
             if not t:
                 continue  # optional empty input slot
-            consumed.add(t)
             if t in producers:
                 src, src_port = producers[t]
             elif t in input_like:
-                src, src_port = "", 0
+                src, src_port = "", input_ports.get(t, -1)
             else:
                 # Unknown producer (dangling tensor): treat like a graph input
                 # but flag it so downstream knows the model is odd.
@@ -285,18 +284,16 @@ def build_edges(ir: GraphIR) -> None:
                 src, src_port = "", 0
             add_edge(src, src_port, n.id, port, t)
 
-    # Graph outputs that no node consumes (or produced directly by inputs).
-    for v in ir.outputs:
-        if v.name in consumed:
-            continue
+    # Intermediate tensors can also be exported.
+    for port, v in enumerate(ir.outputs):
         if v.name in producers:
             src, src_port = producers[v.name]
         elif v.name in input_like:
-            src, src_port = "", 0
+            src, src_port = "", input_ports.get(v.name, -1)
         else:
             warnings.append(f"graph output '{v.name}' has no producer")
             continue
-        add_edge(src, src_port, "", 0, v.name)
+        add_edge(src, src_port, "", port, v.name)
 
     ir.edges = edges
     ir.warnings.extend(warnings)

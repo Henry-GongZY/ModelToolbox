@@ -209,3 +209,17 @@ def test_is_torch_available_cached(monkeypatch):
     assert pytorch_importer.is_torch_available(force_refresh=True) is True
     assert len(calls) == 2
 
+
+
+def test_parameter_count_independent_of_leaf_rules_and_weight_sharing():
+    import torch.nn as nn
+    from modeltoolbox.pytorch_worker import _module_tree
+
+    left, right = nn.Linear(4, 3), nn.Linear(4, 3)
+    right.weight = left.weight
+    model = nn.Sequential(nn.Sequential(left), right)
+    plain = _module_tree(model, [])
+    folded = _module_tree(model, [{"path_pattern": "0"}])
+    assert plain["total_param_count"] == folded["total_param_count"] == 18
+    assert folded["children"][0]["param_count"] == 15
+    assert folded["children"][0]["param_bytes"] == 15 * left.weight.element_size()

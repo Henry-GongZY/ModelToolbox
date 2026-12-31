@@ -470,6 +470,7 @@ function renderDiffSummary() {
   const rows = [["相同", sum.unchanged], ["新增(B)", sum.added], ["删除(A)", sum.removed],
     ["算子", sum.op_changed], ["属性", sum.attr_changed], ["shape", sum.shape_changed],
     ["dtype", sum.dtype_changed], ["参数", sum.param_changed], ["连接", sum.connection_changed],
+    ["新增边", sum.edge_added], ["删除边", sum.edge_removed],
     ["歧义", sum.ambiguous]].filter((r) => r[1]);
   const interesting = d.node_diffs.filter((nd) => nd.kind !== "unchanged");
   state.navList = interesting;
@@ -1232,7 +1233,7 @@ function renderPtMain() {
   if (toggleBtn) toggleBtn.textContent = overview ? "切到 FX 详细" : "切到模块概览";
   const fxNodes = res.fx_graph && Array.isArray(res.fx_graph.nodes) ? res.fx_graph.nodes : [];
   const modCount = countModules(res.module_tree);
-  const paramSum = totalModuleParams(res.module_tree);
+  const paramSum = res.module_tree.total_param_count ?? totalModuleParams(res.module_tree);
   const fxBadge = fxNodes.length
     ? `<span class="pt-badge ok">FX 已捕获: ${fxNodes.length} 节点</span>`
     : `<span class="pt-badge warn">⚠ FX 降级</span>`;

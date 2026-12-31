@@ -1,15 +1,9 @@
-import os
-import subprocess
-import sys
-
 import pytest
 
 from helpers import make_ir
 from modeltoolbox.diff_engine import DIFF_KINDS, diff_models
 from modeltoolbox.onnx_importer import load_onnx
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FIXTURES = os.path.join(ROOT, "fixtures")
 
 LIN_A = dict(
     nodes=[
@@ -193,21 +187,19 @@ def test_unknown_shapes_not_reported_as_changed():
     assert _kinds(d) == {"unchanged"}
 
 
-def test_end_to_end_real_fixtures():
-    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make_fixtures.py")],
-                   check=True, capture_output=True, cwd=ROOT)
-    a = load_onnx(os.path.join(FIXTURES, "linear.onnx"), "fa")
-    b = load_onnx(os.path.join(FIXTURES, "renamed_linear.onnx"), "fb")
+def test_end_to_end_real_fixtures(fx):
+    a = load_onnx(fx("linear.onnx"), "fa")
+    b = load_onnx(fx("renamed_linear.onnx"), "fb")
     d = diff_models(a, b)
     assert _kinds(d) == {"unchanged"}, d.summary
     assert d.topology_identical is True
 
-    b2 = load_onnx(os.path.join(FIXTURES, "op_replaced.onnx"), "fc")
+    b2 = load_onnx(fx("op_replaced.onnx"), "fc")
     d2 = diff_models(a, b2)
     kinds = _kinds(d2)
     assert "op_changed" in kinds and "unchanged" in kinds
 
-    b3 = load_onnx(os.path.join(FIXTURES, "attr_changed.onnx"), "fd")
+    b3 = load_onnx(fx("attr_changed.onnx"), "fd")
     d3 = diff_models(a, b3)
     # strides [2,2] changes both the attribute AND (legitimately) the output
     # shape; primary kind follows priority (shape_changed), and both changes
@@ -219,15 +211,15 @@ def test_end_to_end_real_fixtures():
     strides = next(c for c in attr_nd.changes if c.field == "attr:strides")
     assert strides.after == [2, 2]
 
-    b4 = load_onnx(os.path.join(FIXTURES, "node_added.onnx"), "fe")
+    b4 = load_onnx(fx("node_added.onnx"), "fe")
     d4 = diff_models(a, b4)
     assert d4.summary["added"] == 1
 
-    b5 = load_onnx(os.path.join(FIXTURES, "shape_changed.onnx"), "ff")
+    b5 = load_onnx(fx("shape_changed.onnx"), "ff")
     d5 = diff_models(a, b5)
     assert "shape_changed" in _kinds(d5)
 
-    b6 = load_onnx(os.path.join(FIXTURES, "weights_differ.onnx"), "fg")
+    b6 = load_onnx(fx("weights_differ.onnx"), "fg")
     d6 = diff_models(a, b6)
     assert _kinds(d6) == {"unchanged"}  # same structure, weights not compared
 

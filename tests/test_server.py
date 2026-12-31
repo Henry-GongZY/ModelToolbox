@@ -4,7 +4,6 @@ import csv
 import io
 import json
 import os
-import subprocess
 import sys
 import threading
 import urllib.error
@@ -17,15 +16,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "backend"))
 
 from modeltoolbox.server import Handler  # noqa: E402
-
-FIXTURES = os.path.join(ROOT, "fixtures")
-
-
-@pytest.fixture(scope="module", autouse=True)
-def fixtures_ready():
-    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make_fixtures.py")],
-                   check=True, capture_output=True, cwd=ROOT)
-    return FIXTURES
 
 
 @pytest.fixture(scope="module")
@@ -65,10 +55,6 @@ def _download(url, payload):
         return r.headers.get("Content-Type"), r.read()
 
 
-def fx(name):
-    return os.path.join(FIXTURES, name)
-
-
 def test_health(server):
     status, body = _get(server + "/api/health")
     assert status == 200 and body["ok"] is True
@@ -86,7 +72,7 @@ def test_static_index(server):
         assert e.code == 404
 
 
-def test_model_load_good(server):
+def test_model_load_good(server, fx):
     status, body = _post(server + "/api/model/load", {"path": fx("linear.onnx")})
     assert status == 200
     assert body["meta"]["node_count"] == 3
@@ -94,7 +80,7 @@ def test_model_load_good(server):
     assert len(body["ir"]["nodes"]) == 3
 
 
-def test_model_load_bad_files(server):
+def test_model_load_bad_files(server, fx):
     for name in ("bad_not_onnx.bin", "empty.onnx", "truncated.onnx"):
         status, body = _post(server + "/api/model/load", {"path": fx(name)})
         assert status == 422, name
@@ -110,7 +96,7 @@ def test_model_load_missing_path_field(server):
     assert status == 400
 
 
-def test_diff_end_to_end(server):
+def test_diff_end_to_end(server, fx):
     status, body = _post(server + "/api/diff", {
         "path_a": fx("linear.onnx"), "path_b": fx("renamed_linear.onnx")})
     assert status == 200
@@ -119,12 +105,12 @@ def test_diff_end_to_end(server):
     assert "layouts" not in body  # rendering is Netron's job now
 
 
-def test_diff_missing_args(server):
+def test_diff_missing_args(server, fx):
     status, body = _post(server + "/api/diff", {"path_a": fx("linear.onnx")})
     assert status == 400
 
 
-def test_fold_roundtrip(server):
+def test_fold_roundtrip(server, fx):
     status, body = _post(server + "/api/diff", {
         "path_a": fx("linear.onnx"), "path_b": fx("linear.onnx")})
     assert status == 200
@@ -150,7 +136,7 @@ def test_fold_bad_diff_id(server):
     assert status == 400
 
 
-def test_profile_load_with_model(server):
+def test_profile_load_with_model(server, fx):
     status, m = _post(server + "/api/model/load", {"path": fx("linear.onnx")})
     model_id = m["model_id"]
     status, body = _post(server + "/api/profile/load", {
@@ -161,14 +147,14 @@ def test_profile_load_with_model(server):
     assert body["op_by_node"]["conv_1"] == "Conv"
 
 
-def test_profile_load_without_model(server):
+def test_profile_load_without_model(server, fx):
     status, body = _post(server + "/api/profile/load", {
         "path": fx("profile_linear.json")})
     assert status == 200
     assert "mapped" not in body  # no model to map against — honest response
 
 
-def test_profile_load_bad_file(server):
+def test_profile_load_bad_file(server, fx):
     status, m = _post(server + "/api/model/load", {"path": fx("linear.onnx")})
     status, body = _post(server + "/api/profile/load", {
         "path": fx("bad_not_onnx.bin"), "model_id": m["model_id"]})
@@ -176,7 +162,7 @@ def test_profile_load_bad_file(server):
     assert body["error"]["kind"] == "profile_format_error"
 
 
-def test_export_diff_formats(server):
+def test_export_diff_formats(server, fx):
     status, body = _post(server + "/api/diff", {
         "path_a": fx("linear.onnx"), "path_b": fx("op_replaced.onnx")})
     diff_id = body["diff_id"]
@@ -194,7 +180,7 @@ def test_export_diff_formats(server):
             assert any(r[0] == "op_changed" for r in rows[1:])
 
 
-def test_export_profile_formats(server):
+def test_export_profile_formats(server, fx):
     status, m = _post(server + "/api/model/load", {"path": fx("linear.onnx")})
     status, p = _post(server + "/api/profile/load", {
         "path": fx("profile_linear.json"), "model_id": m["model_id"]})
@@ -210,7 +196,7 @@ def test_export_profile_formats(server):
     assert rows[0][:2] == ["node_id", "op_type"]
 
 
-def test_delete_session(server):
+def test_delete_session(server, fx):
     status, m = _post(server + "/api/model/load", {"path": fx("linear.onnx")})
     mid = m["model_id"]
     req = urllib.request.Request(server + f"/api/model/{mid}", method="DELETE")
@@ -238,7 +224,7 @@ def test_invalid_json_body(server):
         assert e.code == 400
 
 
-def test_model_upload_and_nodes(server):
+def test_model_upload_and_nodes(server, fx):
     import base64
     with open(fx("linear.onnx"), "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
@@ -262,7 +248,7 @@ def test_model_upload_and_nodes(server):
     assert any(p["name"] == "conv_1.weight" for p in nodes["nodes"][0]["params"])
 
 
-def test_profile_upload(server):
+def test_profile_upload(server, fx):
     import base64
     status, m = _post(server + "/api/model/load", {"path": fx("linear.onnx")})
     with open(fx("profile_linear.json"), "rb") as f:
@@ -274,7 +260,7 @@ def test_profile_upload(server):
     assert body["mapped"]["coverage"] == 1.0
 
 
-def test_netron_viewer_routes(server):
+def test_netron_viewer_routes(server, fx):
     import base64 as b64mod
     with open(fx("linear.onnx"), "rb") as f:
         raw = f.read()
@@ -345,14 +331,14 @@ def test_netron_apply_hunks_shifted_and_fail_loud():
         netron_assets._apply_hunks("a\nb\nc\nx\na\nb\nc\n", hunks)
 
 
-def test_diff_nonexistent_path_returns_422(server):
+def test_diff_nonexistent_path_returns_422(server, fx):
     status, body = _post(server + "/api/diff", {
         "path_a": "/no/such_a.onnx", "path_b": fx("linear.onnx")})
     assert status == 422
     assert body["error"]["kind"] == "model_load_error"
 
 
-def test_export_profile_html_escaped(server):
+def test_export_profile_html_escaped(server, fx):
     import base64
     status, m = _post(server + "/api/model/load", {"path": fx("linear.onnx")})
     prof = {

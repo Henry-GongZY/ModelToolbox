@@ -1,5 +1,4 @@
 import json
-import os
 
 import pytest
 
@@ -248,19 +247,25 @@ def test_fingerprint_mismatch_warning():
     assert "relu_1" in mp.per_node
 
 
-def test_fingerprint_match_ok(tmp_path):
-    import hashlib
+def test_fingerprint_match_ok(tmp_path, fx):
     from modeltoolbox.onnx_importer import load_onnx
-    subprocess_make = None
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    model_path = os.path.join(root, "fixtures", "linear.onnx")
-    if not os.path.exists(model_path):
-        import subprocess, sys
-        subprocess.run([sys.executable, os.path.join(root, "scripts", "make_fixtures.py")],
-                       check=True, capture_output=True, cwd=root)
-    ir = load_onnx(model_path, "m")
+    ir = load_onnx(fx("linear.onnx"), "m")
     p = load_profile_text(json.dumps(
         {"schema_version": 1, "unit": "us", "model_fingerprint": ir.fingerprints["content"],
          "measurements": [{"node_name": "conv_1", "duration": 5.0}]}), "x.json")
     mp = map_profile(p, ir)
     assert mp.model_fingerprint_matched is True
+
+
+@pytest.mark.parametrize("text", [
+    "node_name,duration_us\nx,NaN\n",
+    "node_name,duration_us\nx,Infinity\n",
+    '{"schema_version":1,"measurements":[{"duration":1e309}]}',
+    '{"schema_version":1,"measurements":[{"duration":1,"calls":-2.0}]}',
+    '{"schema_version":1,"unit":"s","measurements":[{"duration":1e308}]}',
+    '{"schema_version":1,"unit":"ms","end_to_end_us":1e308,"measurements":[]}',
+    '{"schema_version":1,"measurements":[{"duration":1e308},{"duration":1e308}]}',
+])
+def test_reject_invalid_profile_numbers(text):
+    with pytest.raises(ProfileFormatError):
+        load_profile_text(text)

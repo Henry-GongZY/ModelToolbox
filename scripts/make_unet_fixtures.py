@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(ROOT, "fixtures", "pytorch"))
 from modeltoolbox.onnx_importer import load_onnx  # noqa: E402
 from unet_models import UNet5, UNet5Stem  # noqa: E402
 
-FIXTURES = os.path.join(ROOT, "fixtures")
+FIXTURES = os.environ.get("MTBX_FIXTURE_DIR", os.path.join(ROOT, "fixtures"))
 
 
 def export_onnx(model: torch.nn.Module, path: str) -> None:

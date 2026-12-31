@@ -1,7 +1,5 @@
 import json
 import os
-import subprocess
-import sys
 
 import numpy as np
 import onnx
@@ -10,23 +8,6 @@ from onnx import TensorProto, helper, numpy_helper
 
 from modeltoolbox.ir import GraphIR
 from modeltoolbox.onnx_importer import ModelLoadError, load_onnx, load_onnx_bytes
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FIXTURES = os.path.join(ROOT, "fixtures")
-SCRIPT = os.path.join(ROOT, "scripts", "make_fixtures.py")
-
-
-@pytest.fixture(scope="module", autouse=True)
-def fixtures_ready():
-    subprocess.run(
-        [sys.executable, SCRIPT], check=True, capture_output=True, cwd=ROOT
-    )
-    return FIXTURES
-
-
-def fx(name):
-    return os.path.join(FIXTURES, name)
-
 
 # ---- inline-constructed small model ----------------------------------------
 
@@ -91,7 +72,7 @@ def test_empty_and_duplicate_node_names():
     assert ir2.nodes[1].name == "neg1"
 
 
-def test_initializer_metadata_and_params():
+def test_initializer_metadata_and_params(fx):
     ir = load_onnx(fx("linear.onnx"), "m1")
     assert len(ir.initializers) == 2
     w1 = [p for p in ir.initializers if p.name == "conv_1.weight"][0]
@@ -123,7 +104,7 @@ def test_graph_input_initializer_pattern():
     assert any("'bias'" in w for w in ir.warnings)
 
 
-def test_nested_if_subgraphs_preserved():
+def test_nested_if_subgraphs_preserved(fx):
     ir = load_onnx(fx("nested_if.onnx"), "m2")
     if_node = ir.node("if_1")
     assert if_node is not None
@@ -139,7 +120,7 @@ def test_nested_if_subgraphs_preserved():
     assert "__subgraph__" in if_node.attributes["then_branch"]
 
 
-def test_fingerprints_and_paths():
+def test_fingerprints_and_paths(fx):
     ir = load_onnx(fx("linear.onnx"), "m3")
     assert set(ir.fingerprints) >= {"structure", "topology", "content"}
     assert ir.file_size_bytes == os.path.getsize(fx("linear.onnx"))
@@ -149,14 +130,14 @@ def test_fingerprints_and_paths():
         assert ir.fingerprints["content"] == hashlib.sha256(f.read()).hexdigest()
 
 
-def test_roundtrip_json():
+def test_roundtrip_json(fx):
     ir = load_onnx(fx("linear.onnx"), "m4")
     js = ir.to_json()
     ir2 = GraphIR.from_json(js)
     assert ir2.to_json() == js
 
 
-def test_bad_files_raise_readable():
+def test_bad_files_raise_readable(fx):
     for name in ("bad_not_onnx.bin", "empty.onnx", "truncated.onnx"):
         with pytest.raises(ModelLoadError) as exc:
             load_onnx(fx(name), "bad")
@@ -165,7 +146,7 @@ def test_bad_files_raise_readable():
         assert "traceback" not in msg
 
 
-def test_fixture_diff_family_loads():
+def test_fixture_diff_family_loads(fx):
     """All valid diff-family fixtures parse and differ from linear as expected."""
     from modeltoolbox.ir import assign_fingerprints
 
@@ -183,7 +164,7 @@ def test_fixture_diff_family_loads():
     assert wd.fingerprints["topology"] == base.fingerprints["topology"]
 
 
-def test_profile_fixtures_exist_and_valid_json():
+def test_profile_fixtures_exist_and_valid_json(fx):
     with open(fx("profile_linear.json")) as f:
         prof = json.load(f)
     assert prof["schema_version"] == 1

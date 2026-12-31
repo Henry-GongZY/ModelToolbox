@@ -5,8 +5,6 @@ nodes, UNet core fully matched), and PyTorch module-tree loading.
 """
 
 import os
-import subprocess
-import sys
 
 import pytest
 
@@ -20,23 +18,14 @@ from modeltoolbox.onnx_importer import load_onnx  # noqa: E402
 from modeltoolbox.pytorch_importer import PyTorchImportSpec, load_pytorch_module  # noqa: E402
 
 
-@pytest.fixture(scope="module", autouse=True)
-def unet_fixtures():
-    r = subprocess.run(
-        [sys.executable, os.path.join(ROOT, "scripts", "make_unet_fixtures.py")],
-        capture_output=True, text=True, cwd=ROOT)
-    assert r.returncode == 0, f"fixture generation failed:\n{r.stdout}\n{r.stderr}"
-    return FIXTURES
-
-
 @pytest.fixture(scope="module")
 def ir_a(unet_fixtures):
-    return load_onnx(os.path.join(FIXTURES, "unet5_512.onnx"), "ua")
+    return load_onnx(os.path.join(unet_fixtures, "unet5_512.onnx"), "ua")
 
 
 @pytest.fixture(scope="module")
 def ir_b(unet_fixtures):
-    return load_onnx(os.path.join(FIXTURES, "unet5_512_stem.onnx"), "ub")
+    return load_onnx(os.path.join(unet_fixtures, "unet5_512_stem.onnx"), "ub")
 
 
 # ---- ONNX structure ----
@@ -66,15 +55,18 @@ def test_unet_b_is_superset(ir_a, ir_b):
 def test_unet_core_matches_and_stem_is_added(ir_a, ir_b):
     d = diff_models(ir_a, ir_b)
     s = d.summary
-    # the shared UNet core must be fully paired; exactly ONE node legitimately
-    # changes its upstream connection (/inc/conv1 now consumes stem_act),
-    # everything else is unchanged
+    # Both ends of the paired core change: the stem feeds the first conv,
+    # and the residual Add replaces the head as the exported output.
     assert s["unchanged"] + s["connection_changed"] == len(ir_a.nodes)
     assert s["added"] == len(ir_b.nodes) - len(ir_a.nodes)
     assert s["removed"] == 0 and s["ambiguous"] == 0
     assert s["op_changed"] == 0 and s["shape_changed"] == 0 and s["attr_changed"] == 0
     conn = [nd for nd in d.node_diffs if nd.kind == "connection_changed"]
-    assert len(conn) == 1 and conn[0].a_node_id == "/inc/conv1/Conv"
+    assert len(conn) == 2
+    assert {nd.a_node_id: [c.field for c in nd.changes] for nd in conn} == {
+        "/inc/conv1/Conv": ["inputs"],
+        "/head/Conv": ["graph_outputs"],
+    }
     added = [nd for nd in d.node_diffs if nd.kind == "added"]
     added_b_ids = {nd.b_node_id for nd in added}
     # the added nodes must be exactly the stem convs, their activation and

@@ -147,12 +147,13 @@ def _param_map(n) -> Dict[str, tuple]:
     return {p.name: (p.dtype, tuple(p.shape or [])) for p in n.params}
 
 
-def _producer_map(ir: GraphIR) -> Dict[str, str]:
-    out: Dict[str, str] = {}
-    for e in ir.edges:
-        if e.src and e.dst:
-            out[e.tensor] = e.src
-    return out
+def _connections(ir: GraphIR):
+    producers = {e.tensor: (e.src, e.src_port) for e in ir.edges}
+    outputs = {}
+    for edge in ir.edges:
+        if edge.src and not edge.dst:
+            outputs.setdefault(edge.src, []).append((edge.src_port, edge.dst_port))
+    return producers, outputs
 
 
 # ---- main construction -----------------------------------------------------
@@ -176,8 +177,8 @@ def build_diff_ir(a: GraphIR, b: GraphIR, match: MatchResult) -> DiffIR:
         and ir.a_topology_fingerprint == ir.b_topology_fingerprint
     )
 
-    prod_a = _producer_map(a)
-    prod_b = _producer_map(b)
+    prod_a, outputs_a = _connections(a)
+    prod_b, outputs_b = _connections(b)
     nodes_a = {n.id: n for n in a.nodes}
     nodes_b = {n.id: n for n in b.nodes}
 
@@ -250,8 +251,12 @@ def build_diff_ir(a: GraphIR, b: GraphIR, match: MatchResult) -> DiffIR:
             # same-shape different-values are NOT a structural change (by design)
 
         # connection change: rename-tolerant upstream match-context of inputs
-        norm_a = [(c, i) for i, c in enumerate(_ctx_upstream(nu, prod_a, matched_a))]
-        norm_b = [(c, i) for i, c in enumerate(_ctx_upstream(nv, prod_b, matched_b))]
+        ports_a, ports_b = outputs_a.get(nu.id, []), outputs_b.get(nv.id, [])
+        if ports_a != ports_b:
+            kinds.add("connection_changed")
+            changes.append(FieldChange("graph_outputs", ports_a, ports_b, "changed"))
+        norm_a = _ctx_upstream(nu, prod_a, matched_a)
+        norm_b = _ctx_upstream(nv, prod_b, matched_b)
         if norm_a != norm_b:
             kinds.add("connection_changed")
             changes.append(FieldChange("inputs", norm_a, norm_b, "changed"))
@@ -364,18 +369,19 @@ def build_diff_ir(a: GraphIR, b: GraphIR, match: MatchResult) -> DiffIR:
     return ir
 
 
-def _ctx_upstream(node, prod: Dict[str, str], matched: Dict[str, Any]) -> List[str]:
-    """Rename-tolerant upstream context: list of 'match_id|graph_input|unmatched'."""
+def _ctx_upstream(node, producers, matched):
+    """Compare actual port pairs, retaining holes in optional ONNX inputs."""
     out = []
-    for t in node.inputs:
-        if not t:
+    for slot, tensor in enumerate(node.inputs):
+        if not tensor:
             continue
-        p = prod.get(t)
-        if p is None:
-            out.append("graph_input_or_param")
+        src, port = producers.get(tensor, ("", -1))
+        if src:
+            match = matched.get(src)
+            key = match.match_id if match else "unmatched:" + src
         else:
-            m = matched.get(p)
-            out.append(m.match_id if m else "unmatched:" + p)
+            key = "parameter" if port < 0 else "graph_input"
+        out.append((slot, key, port))
     return out
 
 
@@ -393,5 +399,5 @@ def _explain(kind: str, changes: List[FieldChange]) -> str:
     if kind == "param_changed":
         return "parameter shape/metadata changed"
     if kind == "connection_changed":
-        return "connections to upstream nodes changed"
+        return "input or graph output connections changed"
     return kind
